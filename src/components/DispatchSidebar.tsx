@@ -34,6 +34,7 @@ export interface DispatchSidebarProps {
 
     selectedClient?: RouteClient | null;
     onSelectClient?: (client: RouteClient | null) => void;
+    onManualDeliverClient?: (driverId: string, client: RouteClient) => Promise<boolean>;
 }
 
 const DRIVER_COLORS = [
@@ -99,13 +100,14 @@ const DispatchSidebar: React.FC<DispatchSidebarProps> = ({
     showToast, handleCopyClientLinkSidebar, handleCopyTrip,
     copiedClientTripId, copiedTripId, calcWaitCost,
     handleSelectRoute, showTraffic, setShowTraffic,
-    selectedClient = null, onSelectClient
+    selectedClient = null, onSelectClient, onManualDeliverClient
 }) => {
     const [editingTripId, setEditingTripId] = useState<string | null>(null);
     const [editTripFields, setEditTripFields] = useState<{ clientName: string; driverId: string; waitTimeMinutes: number; waitTimeCost: number; cost: number; scheduledAt?: string }>({ clientName: '', driverId: '', waitTimeMinutes: 0, waitTimeCost: 0, cost: 0, scheduledAt: '' });
     const [editWaitRate, setEditWaitRate] = useState<number>(0);
     const [savingEdit, setSavingEdit] = useState(false);
     const [pingingDriverName, setPingingDriverName] = useState<string | null>(null);
+    const [deliveringClientKey, setDeliveringClientKey] = useState<string | null>(null);
 
     // 🛰️ Validación de horario laboral (8:00 AM a 11:40 PM) para respetar privacidad
     const isWithinWorkingHours = (): boolean => {
@@ -319,8 +321,39 @@ const DispatchSidebar: React.FC<DispatchSidebarProps> = ({
                                                         : 'bg-white/[0.02] hover:bg-white/[0.06] border-white/[0.04]'
                                                 }`}
                                             >
-                                                <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-black text-xs shrink-0 ${client.isDelivered ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 shadow-[0_0_10px_rgba(16,185,129,0.2)]' : 'bg-gray-700/50 text-gray-300 border border-gray-600/50'}`}>
-                                                    {cIdx + 1}
+                                                <div className="flex flex-col items-center gap-1.5 shrink-0">
+                                                    <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-black text-xs ${client.isDelivered ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 shadow-[0_0_10px_rgba(16,185,129,0.2)]' : 'bg-gray-700/50 text-gray-300 border border-gray-600/50'}`}>
+                                                        {cIdx + 1}
+                                                    </div>
+                                                    {!client.isDelivered && onManualDeliverClient && activeDriverId && (() => {
+                                                        const clientKey = `${activeDriverId}-${client.order || (cIdx + 1)}-${cIdx}`;
+                                                        const isDelivering = deliveringClientKey === clientKey;
+                                                        return (
+                                                            <button
+                                                                type="button"
+                                                                disabled={isDelivering}
+                                                                onClick={async (e) => {
+                                                                    e.stopPropagation();
+                                                                    if (!window.confirm(`¿Finalizar entrega #${cIdx + 1} (${client.name})?`)) return;
+                                                                    setDeliveringClientKey(clientKey);
+                                                                    try {
+                                                                        await onManualDeliverClient(activeDriverId, {
+                                                                            ...client,
+                                                                            order: client.order || (cIdx + 1),
+                                                                        });
+                                                                    } finally {
+                                                                        setDeliveringClientKey(null);
+                                                                    }
+                                                                }}
+                                                                title="Finalizar entrega manualmente"
+                                                                className="w-8 h-7 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-400 hover:text-emerald-300 flex items-center justify-center transition-all active:scale-95 disabled:opacity-50 cursor-pointer shadow-sm"
+                                                            >
+                                                                <span className={`material-symbols-outlined text-[16px] ${isDelivering ? 'animate-spin' : ''}`}>
+                                                                    {isDelivering ? 'progress_activity' : 'check'}
+                                                                </span>
+                                                            </button>
+                                                        );
+                                                    })()}
                                                 </div>
                                                 <div className="min-w-0 flex-1 flex flex-col justify-center min-h-[32px]">
                                                     <div className="flex items-center gap-2">

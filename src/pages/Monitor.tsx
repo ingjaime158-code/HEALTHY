@@ -14,7 +14,7 @@ import MapContent from '../components/MapContent';
 
 import { useRealtimeTracking } from '../hooks/useRealtimeTracking';
 import { pushToGoogleSheets } from '../services/googleSheetsService';
-import { buildDriverProgress, applyDeliveryLogsToRouteDrivers, fetchTodayDeliveryLogs, DriverRouteInfo, RouteClient } from '../services/routeMonitorService';
+import { buildDriverProgress, applyDeliveryLogsToRouteDrivers, fetchTodayDeliveryLogs, markClientDeliveredManually, DriverRouteInfo, RouteClient } from '../services/routeMonitorService';
 import { NewClientSidebar } from '../components/NewClientSidebar';
 import DispatchSidebar from '../components/DispatchSidebar';
 import { useAppStore } from '../store/useStore';
@@ -915,6 +915,31 @@ const FleetMonitor = () => {
         }
     };
 
+    const handleManualDeliverClient = useCallback(async (driverId: string, client: RouteClient): Promise<boolean> => {
+        const activeRoute = selectedRoute || 'evening';
+        const res = await markClientDeliveredManually({
+            driverId,
+            clientName: client.name,
+            clientOrder: client.order || 1,
+            routeType: activeRoute,
+        });
+
+        if (!res.ok) {
+            showToast(res.error || 'No se pudo finalizar la entrega.', 'error');
+            return false;
+        }
+
+        try {
+            const logs = await fetchTodayDeliveryLogs(activeRoute);
+            setRouteDrivers(prev => applyDeliveryLogsToRouteDrivers(prev, logs));
+        } catch (err) {
+            console.warn('[Monitor] Error refreshing delivery logs after manual completion:', err);
+        }
+
+        showToast(`✅ Entrega de ${client.name} finalizada.`, 'success');
+        return true;
+    }, [selectedRoute]);
+
     const filteredDriversForStatus = useMemo(() => {
         if (!selectedRoute) return drivers;
         
@@ -1066,6 +1091,7 @@ const FleetMonitor = () => {
 
                 selectedClient={selectedClient}
                 onSelectClient={setSelectedClient}
+                onManualDeliverClient={handleManualDeliverClient}
             />
         </div>
     );

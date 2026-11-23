@@ -1116,3 +1116,107 @@ export function applyDeliveryLogsToRouteDrivers(
 
   return updatedDrivers;
 }
+
+/**
+ * Marks a single route client as delivered manually from the web dispatch sidebar.
+ * Avoids overwriting another client's delivery log if the client_order slot is already
+ * occupied by a different client name (e.g. after fixing a duplicate row in Sheets).
+ */
+export async function markClientDeliveredManually(params: {
+  driverId: string;
+  clientName: string;
+  clientOrder: number;
+  routeType: 'morning' | 'evening';
+}): Promise<{ ok: boolean; error?: string }> {
+  const { driverId, clientName, clientOrder, routeType } = params;
+  if (!driverId || !clientName) {
+    return { ok: false, error: 'Falta el repartidor o el nombre del cliente.' };
+  }
+
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  let localToday = nowIso.split('T')[0];
+  try {
+    localToday = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Mexico_City',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(nowDate);
+  } catch {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    localToday = `${nowDate.getFullYear()}-${pad(nowDate.getMonth() + 1)}-${pad(nowDate.getDate())}`;
+  }
+
+  let targetOrder = Number.isFinite(clientOrder) && clientOrder > 0 ? Math.floor(clientOrder) : 1;
+
+  // Check existing logs for this driver/route/date to avoid colliding with another client's order slot
+  try {
+    const { data: existingLogs } = await supabase
+      .from('delivery_logs')
+      .select('client_order, client_name')
+      .eq('driver_id', driverId)
+      .eq('route_type', routeType)
+      .eq('delivery_date', localToday);
+
+    if (existingLogs && existingLogs.length > 0) {
+      const normalizedTarget = normalizeName(clientName);
+      const sameClientLog = existingLogs.find(
+        (l: any) => normalizeName(l.client_name || '') === normalizedTarget
+      );
+
+      if (sameClientLog && typeof sameClientLog.client_order === 'number') {
+        targetOrder = sameClientLog.client_order;
+      } else {
+        const slotOccupant = existingLogs.find((l: any) => l.client_order === targetOrder);
+        if (slotOccupant && normalizeName(slotOccupant.client_name || '') !== normalizedTarget) {
+          const maxOrder = existingLogs.reduce(
+            (max: number, l: any) => (typeof l.client_order === 'number' && l.client_order > max ? l.client_order : max),
+            targetOrder
+          );
+          targetOrder = maxOrder + 1;
+        }
+      }
+    }
+  } catch (checkErr) {
+    console.warn('[routeMonitor] Could not inspect existing delivery_logs before manual delivery:', checkErr);
+  }
+
+  // Prefer the SECURITY DEFINER RPC so it works reliably under all RLS configurations
+  const { data: rpcOk, error: rpcError } = await supabase.rpc('driver_sync_delivery_log', {
+    p_driver_id: driverId,
+    p_client_name: clientName,
+    p_client_order: targetOrder,
+    p_route_type: routeType,
+    p_status: 'delivered',
+    p_delivered_at: nowIso,
+    p_delivery_date: localToday,
+  });
+
+  if (!rpcError && rpcOk !== false) {
+    return { ok: true };
+  }
+
+  // Fallback to direct table upsert if RPC is unavailable
+  const { error: upsertError } = await supabase
+    .from('delivery_logs')
+    .upsert(
+      {
+        driver_id: driverId,
+        client_name: clientName,
+        client_order: targetOrder,
+        route_type: routeType,
+        status: 'delivered',
+        delivered_at: nowIso,
+        delivery_date: localToday,
+      },
+      { onConflict: 'driver_id,client_order,route_type,delivery_date' }
+    );
+
+  if (upsertError) {
+    console.error('[routeMonitor] Manual delivery error:', upsertError, rpcError);
+    return { ok: false, error: upsertError.message || rpcError?.message || 'Error al guardar entrega' };
+  }
+
+  return { ok: true };
+}
