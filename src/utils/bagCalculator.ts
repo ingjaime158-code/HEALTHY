@@ -9,7 +9,7 @@
  *   and their bags are calculated separately (minimum 1 bag per person) and summed for the address.
  */
 
-import { getNormalizedClientPlans, parseClientProfile, splitClientNames, ClientPlanItem } from './clientProfile';
+import { getNormalizedClientPlans, parseClientProfile, splitClientNames, formatCompactPlanTypes, ClientPlanItem } from './clientProfile';
 
 export interface ClientConfig {
   extraDishes?: number;
@@ -132,7 +132,7 @@ export function calculateBagsFromPlans(
 
     perPerson.push({
       clientName: subNames[0] || effectivePlans[0]?.clientName || 'Cliente',
-      planType: effectivePlans.map(p => p.planType || 'NINGUNO').join(' + '),
+      planType: formatCompactPlanTypes(effectivePlans.map(p => p.planType)),
       siglas: effectivePlans.map(p => p.siglas || 'C').join(' + '),
       tiempos: totalTiemposSingle,
       dishesSunMon,

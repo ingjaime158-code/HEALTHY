@@ -124,6 +124,82 @@ export function splitClientNames(fullName: string | null | undefined): string[] 
   return [fullName.trim()];
 }
 
+/**
+ * Expands a composite or compact planType string (e.g. "2x HEALTHY + SLIM" or "HEALTHY + HEALTHY")
+ * into a flat array of individual uppercase plan names.
+ */
+export function parsePlanTypesList(rawPlanType: string | null | undefined): string[] {
+  if (!rawPlanType || !rawPlanType.trim()) return [];
+  const tokens = rawPlanType
+    .split(/\s+\+\s+/)
+    .map(t => t.trim().toUpperCase())
+    .filter(Boolean);
+
+  const expanded: string[] = [];
+  for (const token of tokens) {
+    const multMatch = token.match(/^(\d+)\s*[xX×]\s+(.+)$/);
+    if (multMatch) {
+      const count = Math.min(Math.max(parseInt(multMatch[1], 10) || 1, 1), 20);
+      const name = multMatch[2].trim();
+      if (name) {
+        for (let i = 0; i < count; i++) {
+          expanded.push(name);
+        }
+      }
+    } else {
+      expanded.push(token);
+    }
+  }
+  return expanded;
+}
+
+/**
+ * Ensures a single plan item's planType is a clean atomic plan name (self-healing legacy/corrupted
+ * strings like "HEALTHY + HEALTHY + HEALTHY" or "2x HEALTHY").
+ */
+export function sanitizeSinglePlanType(
+  rawPlanType: string | null | undefined,
+  index?: number
+): string {
+  const expanded = parsePlanTypesList(rawPlanType);
+  if (expanded.length === 0) return 'NINGUNO';
+  if (expanded.length === 1) return expanded[0];
+  if (index !== undefined && expanded[index]) return expanded[index];
+  return expanded[0];
+}
+
+/**
+ * Formats an array of individual plan types into a compact, readable summary string.
+ * Groups repeated plans using a multiplier prefix (Option A):
+ *   ['HEALTHY', 'HEALTHY'] -> '2x HEALTHY'
+ *   ['HEALTHY', 'SLIM'] -> 'HEALTHY + SLIM'
+ *   ['HEALTHY', 'HEALTHY', 'SLIM'] -> '2x HEALTHY + SLIM'
+ */
+export function formatCompactPlanTypes(planTypes: Array<string | null | undefined>): string {
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+
+  for (const raw of planTypes) {
+    const clean = sanitizeSinglePlanType(raw);
+    if (!clean) continue;
+    if (!counts.has(clean)) {
+      order.push(clean);
+      counts.set(clean, 1);
+    } else {
+      counts.set(clean, (counts.get(clean) || 0) + 1);
+    }
+  }
+
+  if (order.length === 0) return 'NINGUNO';
+
+  return order
+    .map(plan => {
+      const count = counts.get(plan) || 1;
+      return count > 1 ? `${count}x ${plan}` : plan;
+    })
+    .join(' + ');
+}
+
 const DEFAULT_PROFILE: ClientProfileConfig = {
   planType: 'HEALTHY',
   plansCount: 1,
@@ -205,11 +281,8 @@ export function getNormalizedClientPlans(
   const profile = parseClientProfile(emailJson);
   const subNames = splitClientNames(clientName);
 
-  // Split composite top-level strings (e.g. "HEALTHY + SLIM", "C + D+C") by spaced '+'
-  const topPlans = (profile.planType !== undefined ? profile.planType : 'HEALTHY')
-    .split(/\s+\+\s+/)
-    .map(s => s.trim())
-    .filter(Boolean);
+  // Split composite or compact top-level strings (e.g. "2x HEALTHY", "HEALTHY + SLIM", "C + D+C")
+  const topPlans = parsePlanTypesList(profile.planType !== undefined ? profile.planType : 'HEALTHY');
   const topSiglas = (profile.siglas || 'C')
     .split(/\s+\+\s+/)
     .map(s => s.trim())
@@ -228,7 +301,6 @@ export function getNormalizedClientPlans(
       const fallbackPlanType =
         topPlans[i] ||
         topPlans[0] ||
-        (profile.planType !== undefined && !profile.planType.includes(' + ') ? profile.planType : 'HEALTHY') ||
         'NINGUNO';
 
       const fallbackSiglas =
@@ -244,7 +316,7 @@ export function getNormalizedClientPlans(
       result.push({
         id: existing?.id || `plan-${i + 1}`,
         clientName: personName,
-        planType: (rawPlanType || 'NINGUNO').trim().toUpperCase(),
+        planType: sanitizeSinglePlanType(rawPlanType, i),
         package: sigCfg.package,
         siglas: sigCfg.siglas,
         tiempos: sigCfg.tiempos
@@ -260,14 +332,12 @@ export function getNormalizedClientPlans(
       const sigCfg = getSiglasConfig(p.siglas || p.package || profile.siglas || 'C');
       const resolvedPlanType =
         p.planType !== undefined && p.planType !== ''
-          ? p.planType
-          : profile.planType !== undefined && profile.planType !== ''
-          ? profile.planType
-          : 'NINGUNO';
+          ? sanitizeSinglePlanType(p.planType, idx)
+          : topPlans[idx] || topPlans[0] || 'NINGUNO';
       return {
         id: p.id || `plan-${idx + 1}`,
         clientName: p.clientName || subNames[0] || '',
-        planType: resolvedPlanType.trim().toUpperCase(),
+        planType: resolvedPlanType,
         package: sigCfg.package,
         siglas: sigCfg.siglas,
         tiempos: sigCfg.tiempos
@@ -276,10 +346,7 @@ export function getNormalizedClientPlans(
   }
 
   const sigCfg = getSiglasConfig(profile.siglas || profile.package || 'C');
-  const resolvedPlanType =
-    profile.planType !== undefined && profile.planType !== ''
-      ? profile.planType.trim().toUpperCase()
-      : 'NINGUNO';
+  const resolvedPlanType = topPlans[0] || 'NINGUNO';
 
   return [
     {
@@ -308,14 +375,14 @@ export function serializeClientPlansProfile(
     return {
       id: p.id || `plan-${idx + 1}`,
       clientName: p.clientName,
-      planType: (p.planType || 'NINGUNO').trim().toUpperCase(),
+      planType: sanitizeSinglePlanType(p.planType, idx),
       package: sigCfg.package,
       siglas: sigCfg.siglas,
       tiempos: sigCfg.tiempos
     };
   });
 
-  const finalPlanType = normalizedPlans.map(p => p.planType || 'NINGUNO').join(' + ') || 'NINGUNO';
+  const finalPlanType = formatCompactPlanTypes(normalizedPlans.map(p => p.planType));
   const finalSiglas = normalizedPlans.map(p => p.siglas || 'C').join(' + ') || 'C';
   const finalPackage = normalizedPlans.map(p => p.package || 'Comida').join(' + ') || 'Comida';
   const totalPlansCount = normalizedPlans.length || 1;

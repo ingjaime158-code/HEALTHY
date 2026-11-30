@@ -20,6 +20,9 @@ import {
   normalizeSiglas,
   getNormalizedClientPlans,
   splitClientNames,
+  parsePlanTypesList,
+  sanitizeSinglePlanType,
+  formatCompactPlanTypes,
   ClientPlanItem
 } from '../utils/clientProfile';
 import { useHealthyDreamsStore } from '../store/useHealthyDreamsStore';
@@ -112,7 +115,7 @@ const ClientManager: React.FC = () => {
       const subNames = splitClientNames(biz.name);
       const bagsBreakdown = calculateBagsBreakdown(biz.email, biz.name, currentDayIndex);
 
-      const planType = plans.map(p => p.planType).join(' + ') || 'NINGUNO';
+      const planType = formatCompactPlanTypes(plans.map(p => p.planType));
       const siglas = plans.map(p => p.siglas).join(' + ') || 'C';
       const plansCount = plans.length;
       const tiempos = bagsBreakdown.totalTiempos;
@@ -1308,7 +1311,13 @@ const ClientManager: React.FC = () => {
       ): Business | null => {
         const dbConfig = parseClientProfile(dbClient);
 
-        const nextPlanType = sheetClient.planType || dbConfig.planType || 'HEALTHY';
+        const subNames = splitClientNames(sheetClient.name || dbClient.name);
+        const people = subNames.length > 0 ? subNames : [sheetClient.name || dbClient.name];
+        const rawNextPlanType = sheetClient.planType || dbConfig.planType || 'HEALTHY';
+        const parsedPlanTypes = parsePlanTypesList(rawNextPlanType);
+        const targetPlanTypesPerPerson = people.map((_, idx) => parsedPlanTypes[idx] || parsedPlanTypes[0] || 'HEALTHY');
+        const nextPlanType = formatCompactPlanTypes(targetPlanTypesPerPerson);
+
         const statusChanged = dbConfig.isActive !== sheetClient.isActive;
         const routeChanged = Boolean(forceRouteType && dbClient.routeType !== forceRouteType);
         const phoneChanged = (dbClient.phone || '') !== sheetClient.phone;
@@ -1318,7 +1327,8 @@ const ClientManager: React.FC = () => {
         const hasSheetCoords = lat !== 0 || lng !== 0;
         const coordsChanged = hasSheetCoords && (Math.abs(dbClient.lat - lat) > 0.0001 || Math.abs(dbClient.lng - lng) > 0.0001);
         const driverChanged = dbConfig.driver !== finalDriver;
-        const planChanged = Boolean(sheetClient.planType) && dbConfig.planType !== sheetClient.planType;
+        const existingPlansCorrupted = Array.isArray(dbConfig.plans) && dbConfig.plans.some(p => (p.planType || '').includes(' + '));
+        const planChanged = (Boolean(sheetClient.planType) && dbConfig.planType !== nextPlanType) || existingPlansCorrupted;
         const tiemposChanged = dbConfig.tiempos !== sheetClient.tiempos;
         const exclusionsChanged = dbConfig.exclusions !== sheetClient.exclusions;
         const bagsChanged = dbConfig.plansCount !== sheetClient.bags;
@@ -1335,17 +1345,21 @@ const ClientManager: React.FC = () => {
         dbConfig.plansCount = sheetClient.bags !== undefined ? sheetClient.bags : dbConfig.plansCount;
 
         if (planChanged || tiemposChanged || routeChanged) {
-          const subNames = splitClientNames(sheetClient.name || dbClient.name);
-          const defaultSiglas = PACKAGE_SIGLAS[nextPlanType] || (sheetClient.tiempos === 3 ? 'D+C+C' : sheetClient.tiempos === 2 ? 'C+C' : 'C');
-          const sigConfig = getSiglasConfig(defaultSiglas);
-          const normalizedPlans: PlanItem[] = (subNames.length > 0 ? subNames : [sheetClient.name]).map((subName, idx) => ({
-            id: `plan-${idx + 1}`,
-            clientName: subName,
-            planType: nextPlanType.toUpperCase(),
-            package: sigConfig.package,
-            siglas: sigConfig.siglas,
-            tiempos: sigConfig.tiempos
-          }));
+          const perPersonTiempos = Math.max(1, Math.round((sheetClient.tiempos || people.length) / people.length));
+          const normalizedPlans: PlanItem[] = people.map((subName, idx) => {
+            const personPlan = targetPlanTypesPerPerson[idx] || 'HEALTHY';
+            const defaultSiglas = PACKAGE_SIGLAS[personPlan] || (perPersonTiempos === 3 ? 'D+C+C' : perPersonTiempos === 2 ? 'C+C' : 'C');
+            const sigConfig = getSiglasConfig(defaultSiglas);
+            return {
+              id: `plan-${idx + 1}`,
+              clientName: subName,
+              planType: personPlan,
+              package: sigConfig.package,
+              siglas: sigConfig.siglas,
+              tiempos: sigConfig.tiempos
+            };
+          });
+          dbConfig.planType = formatCompactPlanTypes(normalizedPlans.map(p => p.planType));
           dbConfig.siglas = normalizedPlans.map(p => p.siglas).join(' + ');
           dbConfig.package = normalizedPlans.map(p => p.package).join(' + ');
           dbConfig.plansCount = normalizedPlans.length;
@@ -1434,19 +1448,25 @@ const ClientManager: React.FC = () => {
           }
 
           const subNames = splitClientNames(sheetClient.name);
-          const defaultSiglas = PACKAGE_SIGLAS[sheetClient.planType] || (sheetClient.tiempos === 3 ? 'D+C+C' : sheetClient.tiempos === 2 ? 'C+C' : 'C');
-          const sigConfig = getSiglasConfig(defaultSiglas);
-          const initialPlans: PlanItem[] = (subNames.length > 0 ? subNames : [sheetClient.name]).map((subName, idx) => ({
-            id: `plan-${idx + 1}`,
-            clientName: subName,
-            planType: (sheetClient.planType || 'HEALTHY').toUpperCase(),
-            package: sigConfig.package,
-            siglas: sigConfig.siglas,
-            tiempos: sigConfig.tiempos
-          }));
+          const people = subNames.length > 0 ? subNames : [sheetClient.name];
+          const parsedPlanTypes = parsePlanTypesList(sheetClient.planType || 'HEALTHY');
+          const perPersonTiempos = Math.max(1, Math.round((sheetClient.tiempos || people.length) / people.length));
+          const initialPlans: PlanItem[] = people.map((subName, idx) => {
+            const personPlan = parsedPlanTypes[idx] || parsedPlanTypes[0] || 'HEALTHY';
+            const defaultSiglas = PACKAGE_SIGLAS[personPlan] || (perPersonTiempos === 3 ? 'D+C+C' : perPersonTiempos === 2 ? 'C+C' : 'C');
+            const sigConfig = getSiglasConfig(defaultSiglas);
+            return {
+              id: `plan-${idx + 1}`,
+              clientName: subName,
+              planType: personPlan,
+              package: sigConfig.package,
+              siglas: sigConfig.siglas,
+              tiempos: sigConfig.tiempos
+            };
+          });
           
           const newConfig = {
-            planType: initialPlans.map(p => p.planType).join(' + '),
+            planType: formatCompactPlanTypes(initialPlans.map(p => p.planType)),
             plansCount: initialPlans.length,
             exclusions: sheetClient.exclusions || 'Ninguna',
             siglas: initialPlans.map(p => p.siglas).join(' + '),
@@ -1975,14 +1995,14 @@ const ClientManager: React.FC = () => {
       return {
         ...p,
         clientName: subNames[idx] || p.clientName || finalName,
-        planType: (p.planType || 'HEALTHY').toUpperCase(),
+        planType: sanitizeSinglePlanType(p.planType || 'HEALTHY', idx),
         siglas: sigConfig.siglas,
         package: sigConfig.package,
         tiempos: sigConfig.tiempos
       };
     });
 
-    const finalPlanType = normalizedModalPlans.map(p => p.planType).join(' + ') || 'NINGUNO';
+    const finalPlanType = formatCompactPlanTypes(normalizedModalPlans.map(p => p.planType));
     const finalSiglas = normalizedModalPlans.map(p => p.siglas).join(' + ') || 'C';
     const finalPackage = normalizedModalPlans.map(p => p.package).join(' + ') || 'Comida';
     const totalPlansCount = normalizedModalPlans.length;

@@ -3,7 +3,7 @@ import { useMap } from '@vis.gl/react-google-maps';
 import { useAppStore } from '../store/useStore';
 import { addBusiness, getBusinesses, getDrivers, Driver, Business } from '../services/dataService';
 import { pushToGoogleSheets } from '../services/googleSheetsService';
-import { parseClientProfile, serializeClientProfile, ClientPlanItem } from '../utils/clientProfile';
+import { parseClientProfile, serializeClientProfile, formatCompactPlanTypes, ClientPlanItem } from '../utils/clientProfile';
 import { calculateBagsFromPlans } from '../utils/bagCalculator';
 import { useHealthyDreamsStore } from '../store/useHealthyDreamsStore';
 
@@ -861,7 +861,7 @@ export const NewClientSidebar: React.FC<Props> = ({ showToast, setBusinesses }) 
                                     ? firstCustomerDraft.extraDishes + extraDishes
                                     : extraDishes;
 
-                                const finalPlanType = combinedPlans.map(p => p.planType).join(' + ') || 'NINGUNO';
+                                const finalPlanType = formatCompactPlanTypes(combinedPlans.map(p => p.planType));
                                 const finalSiglas = combinedPlans.map(p => p.siglas).join(' + ') || 'C';
                                 const finalPackage = combinedPlans.map(p => p.package).join(' + ') || 'Comida';
                                 const combinedBagsCalc = calculateBagsFromPlans(combinedPlans, finalName, combinedExtraDishes, dayOfWeek);
