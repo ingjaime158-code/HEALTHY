@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { getBusinesses, updateBusiness, getDrivers, Driver, Business } from '../services/dataService';
+import { getBusinesses, updateBusiness, deleteBusiness, getDrivers, Driver, Business } from '../services/dataService';
 
 interface HealthyDreamsState {
   clients: Business[];
@@ -11,6 +11,7 @@ interface HealthyDreamsState {
   // Actions
   fetchClientsAndDrivers: (force?: boolean) => Promise<void>;
   updateClientInStore: (client: Business) => Promise<boolean>;
+  deleteClientInStore: (id: string) => Promise<{ success: boolean; message?: string }>;
   setClients: (clients: Business[]) => void;
   setDrivers: (drivers: Driver[]) => void;
   setError: (error: string | null) => void;
@@ -75,6 +76,17 @@ export const useHealthyDreamsStore = create<HealthyDreamsState>((set, get) => ({
       set({ clients: previousClients });
       return false;
     }
+  },
+
+  deleteClientInStore: async (id: string) => {
+    const res = await deleteBusiness(id);
+    if (!res.success) {
+      return res;
+    }
+    set((state) => ({
+      clients: state.clients.filter((c) => c.id !== id)
+    }));
+    return { success: true };
   },
 
   setClients: (clients) => set({ clients }),

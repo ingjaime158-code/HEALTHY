@@ -452,6 +452,41 @@ function parseSheetClientsCsv(csvText: string, isActive: boolean, strictHeader =
 }
 
 /**
+ * Deletes a client row permanently from Google Sheets (active and inactive tabs)
+ * via the Google Apps Script webhook using exact normalized name matching.
+ */
+export const deleteClientFromGoogleSheets = async (
+    routeType: 'Matutina' | 'Vespertina',
+    data: {
+        name: string;
+        address?: string;
+        phone?: string;
+    }
+): Promise<boolean> => {
+    const url = GAS_URLS[routeType];
+    if (!url) {
+        console.error('[GoogleSheetsService] No GAS URL found for route type:', routeType);
+        return false;
+    }
+
+    try {
+        console.log(`[GoogleSheetsService] Deleting client "${data.name}" from ${routeType} Google Sheet...`);
+        return await sendToGoogleAppsScript(routeType, {
+            action: 'delete_client',
+            name: data.name,
+            nombre: data.name,
+            address: data.address || '',
+            direccion: data.address || '',
+            phone: data.phone || '',
+            telefono: data.phone || ''
+        });
+    } catch (error) {
+        console.error('[GoogleSheetsService] Error deleting client from Google Sheets:', error);
+        return false;
+    }
+};
+
+/**
  * Distributes active client lists to each driver's individual spreadsheet
  */
 export const distributeRoutesToGoogleSheets = async (

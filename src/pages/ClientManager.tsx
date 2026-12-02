@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getBusinesses, updateBusiness, updateBusinessesBatch, addBusiness, getDrivers, getBusinessOrigins, Driver, Business, BusinessOrigin, saveRouteDistributionTelemetry } from '../services/dataService';
-import { pushToGoogleSheets, fetchClientsFromGoogleSheet, distributeRoutesToGoogleSheets } from '../services/googleSheetsService';
+import { pushToGoogleSheets, fetchClientsFromGoogleSheet, distributeRoutesToGoogleSheets, deleteClientFromGoogleSheets } from '../services/googleSheetsService';
 import { solveTSP, solveTSPWithMatrix } from '../utils/routeOptimizer';
 import { AIRouteSuggestionModal } from '../components/AIRouteSuggestionModal';
 import { AISuggestionResult } from '../services/api/aiRouteService';
@@ -96,6 +96,7 @@ const ClientManager: React.FC = () => {
     isLoading: storeLoading, 
     fetchClientsAndDrivers, 
     updateClientInStore,
+    deleteClientInStore,
     setClients: setDbClients
   } = useHealthyDreamsStore();
 
@@ -181,6 +182,8 @@ const ClientManager: React.FC = () => {
   const [selectedStatus, setSelectedStatus] = useState<'ACTIVE' | 'INACTIVE'>('ACTIVE');
   
   const [savingClientId, setSavingClientId] = useState<string | null>(null);
+  const [clientToDelete, setClientToDelete] = useState<any | null>(null);
+  const [isDeletingClient, setIsDeletingClient] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [isSyncingSheets, setIsSyncingSheets] = useState<boolean>(false);
   const [isDistributing, setIsDistributing] = useState<boolean>(false);
@@ -1179,6 +1182,53 @@ const ClientManager: React.FC = () => {
       console.error('Error switching client route:', err);
       showFeedbackToast('❌ Error al cambiar de ruta.');
     } finally {
+      setSavingClientId(null);
+    }
+  };
+
+  const handleConfirmDeleteClient = async () => {
+    if (!clientToDelete || isDeletingClient) return;
+
+    const target = clientToDelete;
+    const targetRoute: 'Matutina' | 'Vespertina' =
+      (target.routeType || selectedRoute) === 'Vespertina' ? 'Vespertina' : 'Matutina';
+
+    setIsDeletingClient(true);
+    setSavingClientId(target.id);
+
+    try {
+      // 1. Eliminar definitivamente de Supabase y del estado local del sistema web
+      const dbResult = await deleteClientInStore(target.id);
+      if (!dbResult.success) {
+        showFeedbackToast(
+          `❌ No se pudo eliminar "${target.name}" de la base de datos: ${dbResult.message || 'Error desconocido'}`
+        );
+        return;
+      }
+
+      // 2. Eliminar definitivamente de la hoja de cálculo de Google Sheets (pestañas activas e inactivas)
+      const sheetSynced = await deleteClientFromGoogleSheets(targetRoute, {
+        name: target.name,
+        address: target.location || '',
+        phone: target.phone || ''
+      });
+
+      setClientToDelete(null);
+
+      if (sheetSynced) {
+        showFeedbackToast(
+          `🗑️ "${target.name}" eliminado definitivamente del sistema, base de datos y hoja de cálculo (${targetRoute}).`
+        );
+      } else {
+        showFeedbackToast(
+          `⚠️ "${target.name}" eliminado del sistema y base de datos, pero falló la sincronización con la hoja de cálculo.`
+        );
+      }
+    } catch (err: any) {
+      console.error('[ClientManager] Error deleting client:', err);
+      showFeedbackToast(`❌ Error inesperado al eliminar "${target.name}".`);
+    } finally {
+      setIsDeletingClient(false);
       setSavingClientId(null);
     }
   };
@@ -2534,7 +2584,7 @@ const ClientManager: React.FC = () => {
                 </div>
 
                 {/* 3. Action Button Header */}
-                <div className="w-28 shrink-0 text-center">Configurar</div>
+                <div className="w-40 shrink-0 text-center">Acciones</div>
               </div>
 
               {/* Rows */}
@@ -2833,16 +2883,27 @@ const ClientManager: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* 3. Action Icon to Edit Column Configurations */}
-                    <div className="w-full lg:w-28 shrink-0 flex items-center justify-end lg:justify-center border-t lg:border-t-0 pt-2 lg:pt-0 border-slate-100">
+                    {/* 3. Action Icons: Edit Configuration & Permanent Delete */}
+                    <div className="w-full lg:w-40 shrink-0 flex items-center justify-end lg:justify-center gap-1.5 border-t lg:border-t-0 pt-2 lg:pt-0 border-slate-100">
                       <button
                         type="button"
                         onClick={() => openEditModal(biz)}
-                        className="flex items-center justify-center gap-1.5 px-3.5 py-1.5 w-full lg:w-auto bg-slate-900 border border-slate-800 text-white hover:bg-purple-600 hover:border-purple-500 rounded-lg transition-all shadow-sm hover:shadow-purple-500/20 active:scale-95 group font-black text-[10px] uppercase tracking-widest"
+                        disabled={savingClientId === biz.id}
+                        className="flex items-center justify-center gap-1.5 px-3 py-1.5 flex-1 lg:flex-initial bg-slate-900 border border-slate-800 text-white hover:bg-purple-600 hover:border-purple-500 rounded-lg transition-all shadow-sm hover:shadow-purple-500/20 active:scale-95 group font-black text-[10px] uppercase tracking-widest disabled:opacity-50"
                         title="Editar Columnas Completas"
                       >
                         <span className="material-symbols-outlined text-[16px] group-hover:rotate-12 transition-transform">edit_note</span>
                         <span>Configurar</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClientToDelete(biz)}
+                        disabled={savingClientId === biz.id}
+                        className="flex items-center justify-center p-1.5 bg-rose-50 border border-rose-200 text-rose-600 hover:bg-rose-600 hover:border-rose-600 hover:text-white rounded-lg transition-all shadow-sm active:scale-95 disabled:opacity-50"
+                        title="Eliminar registro definitivamente"
+                        aria-label={`Eliminar ${biz.name}`}
+                      >
+                        <span className="material-symbols-outlined text-[17px]">delete_forever</span>
                       </button>
                     </div>
                   </div>
@@ -3856,6 +3917,113 @@ const ClientManager: React.FC = () => {
         routeType={selectedRoute}
         allAvailableDrivers={systemDrivers.map(d => d.name.trim().toUpperCase())}
       />
+
+      {/* Modal de Confirmación de Eliminación Definitiva */}
+      {clientToDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+          onClick={() => {
+            if (!isDeletingClient) setClientToDelete(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-2xl border border-rose-200 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="bg-gradient-to-r from-rose-600 to-red-600 px-5 py-4 flex items-center gap-3 text-white">
+              <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
+                <span className="material-symbols-outlined text-[24px]">delete_forever</span>
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-black uppercase tracking-wider leading-tight">
+                  Eliminar registro definitivamente
+                </h3>
+                <p className="text-[11px] text-rose-100 font-semibold mt-0.5">
+                  Esta acción es permanente y no se puede deshacer
+                </p>
+              </div>
+            </div>
+
+            {/* Body */}
+            <div className="p-5 space-y-4">
+              <p className="text-xs sm:text-sm font-bold text-slate-800 leading-relaxed">
+                ¿Estás de acuerdo en eliminar definitivamente este registro del{' '}
+                <span className="text-rose-700 font-black">sistema web</span>, de la{' '}
+                <span className="text-rose-700 font-black">base de datos interna</span> y de la{' '}
+                <span className="text-rose-700 font-black">hoja de cálculo</span>?
+              </p>
+
+              {/* Client Summary Card */}
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black text-slate-900 uppercase truncate" title={clientToDelete.name}>
+                    {clientToDelete.name}
+                  </span>
+                  <span
+                    className={`text-[9px] font-black uppercase px-2 py-0.5 rounded shrink-0 ${
+                      (clientToDelete.routeType || selectedRoute) === 'Vespertina'
+                        ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                        : 'bg-blue-100 text-blue-800 border border-blue-200'
+                    }`}
+                  >
+                    {(clientToDelete.routeType || selectedRoute) === 'Vespertina' ? '🌇 Vespertina' : '🌅 Matutina'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 font-medium break-words">
+                  <span className="font-bold text-slate-500">Dirección:</span>{' '}
+                  {clientToDelete.location || 'Sin dirección registrada'}
+                </p>
+                <p className="text-[10px] font-bold text-slate-500">
+                  Estado actual:{' '}
+                  <span className={clientToDelete.isActive ? 'text-emerald-700' : 'text-rose-700'}>
+                    {clientToDelete.isActive ? 'ACTIVO' : 'INACTIVO'}
+                  </span>
+                </p>
+              </div>
+
+              {/* Scope checklist */}
+              <ul className="space-y-1.5 text-[11px] font-bold text-slate-700 bg-rose-50/70 border border-rose-200/80 rounded-xl p-3">
+                <li className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[15px] text-rose-600 shrink-0">web</span>
+                  <span>Se quitará inmediatamente del sistema web y rutas.</span>
+                </li>
+                <li className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[15px] text-rose-600 shrink-0">database</span>
+                  <span>Se eliminará definitivamente de la base de datos interna (Supabase).</span>
+                </li>
+                <li className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[15px] text-rose-600 shrink-0">table_view</span>
+                  <span>Se eliminará su fila correspondiente en Google Sheets (activos e inactivos).</span>
+                </li>
+              </ul>
+            </div>
+
+            {/* Footer */}
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setClientToDelete(null)}
+                disabled={isDeletingClient}
+                className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 font-black text-xs uppercase tracking-wider transition-colors disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteClient}
+                disabled={isDeletingClient}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-black text-xs uppercase tracking-wider shadow-sm transition-all active:scale-95 disabled:opacity-60"
+              >
+                <span className={`material-symbols-outlined text-[16px] ${isDeletingClient ? 'animate-spin' : ''}`}>
+                  {isDeletingClient ? 'progress_activity' : 'delete_forever'}
+                </span>
+                <span>{isDeletingClient ? 'Eliminando...' : 'Sí, eliminar'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
     </div>
   );
