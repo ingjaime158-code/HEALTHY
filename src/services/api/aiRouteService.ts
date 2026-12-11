@@ -2,6 +2,7 @@ import { supabase } from '../supabaseClient';
 import {
   fetchFullOSRMMatrix,
   fetchOSRMRouteGeometry,
+  haversineMetersRaw,
   isValidCoordinate,
   OSRMLegDetail,
   OSRMSource,
@@ -14,6 +15,142 @@ import {
 } from '../../utils/vrpSolver';
 
 export type { OptimizationMode, OSRMSource, OSRMLegDetail };
+
+export interface DriverFinishProfile {
+  driverName: string;
+  lat: number;
+  lng: number;
+  zoneLabel: string;
+  sampleDays: number;
+  source: 'custom' | 'history';
+  weight: number;
+}
+
+export interface MonterreyZonePreset {
+  id: string;
+  label: string;
+  lat: number;
+  lng: number;
+}
+
+export const MONTERREY_FINISH_ZONES: MonterreyZonePreset[] = [
+  { id: 'santa-catarina', label: 'Santa Catarina', lat: 25.6733, lng: -100.4581 },
+  { id: 'san-pedro', label: 'San Pedro Garza García', lat: 25.6573, lng: -100.3712 },
+  { id: 'cumbres', label: 'Cumbres / Mty Poniente', lat: 25.7350, lng: -100.4050 },
+  { id: 'garcia', label: 'García', lat: 25.8050, lng: -100.5850 },
+  { id: 'escobedo', label: 'General Escobedo', lat: 25.7980, lng: -100.3200 },
+  { id: 'san-nicolas', label: 'San Nicolás', lat: 25.7417, lng: -100.2830 },
+  { id: 'apodaca', label: 'Apodaca / Base', lat: 25.7819, lng: -100.1913 },
+  { id: 'guadalupe', label: 'Guadalupe', lat: 25.6768, lng: -100.2300 },
+  { id: 'juarez', label: 'Benito Juárez', lat: 25.6470, lng: -100.0950 },
+  { id: 'mty-sur', label: 'Monterrey Sur / Contry', lat: 25.6250, lng: -100.2800 },
+  { id: 'carretera-nacional', label: 'Carretera Nacional', lat: 25.5650, lng: -100.2350 },
+  { id: 'mty-centro', label: 'Monterrey Centro', lat: 25.6866, lng: -100.3161 },
+];
+
+/**
+ * Infers a human-readable Monterrey Metro Area zone label from any lat/lng coordinate.
+ */
+export function inferMonterreyZoneLabel(lat: number, lng: number): string {
+  if (!isValidCoordinate(lat, lng)) return 'Zona personalizada';
+  let best = MONTERREY_FINISH_ZONES[0];
+  let bestDist = Infinity;
+  for (const z of MONTERREY_FINISH_ZONES) {
+    const d = haversineMetersRaw(lat, lng, z.lat, z.lng);
+    if (d < bestDist) {
+      bestDist = d;
+      best = z;
+    }
+  }
+  return best.label;
+}
+
+const getFinishStorageKey = (routeType: 'Matutina' | 'Vespertina') =>
+  `hd_driver_finish_targets_${routeType}`;
+
+/**
+ * Loads saved custom/pinned driver finish destinations for a specific shift (Matutina vs Vespertina).
+ */
+export function getSavedDriverFinishTargets(
+  routeType: 'Matutina' | 'Vespertina'
+): Record<string, DriverFinishProfile> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(getFinishStorageKey(routeType));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, DriverFinishProfile> = {};
+    for (const [k, v] of Object.entries<any>(parsed)) {
+      const drv = normalizeDriverName(k);
+      if (drv && v && isValidCoordinate(v.lat, v.lng)) {
+        clean[drv] = {
+          driverName: drv,
+          lat: Number(v.lat),
+          lng: Number(v.lng),
+          zoneLabel: String(v.zoneLabel || inferMonterreyZoneLabel(Number(v.lat), Number(v.lng))),
+          sampleDays: Number(v.sampleDays) || 1,
+          source: 'custom',
+          weight: Number(v.weight) || 1.0,
+        };
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Persists a driver's preferred finish destination / home direction for a specific shift.
+ */
+export function saveDriverFinishTarget(
+  routeType: 'Matutina' | 'Vespertina',
+  driverName: string,
+  target: { lat: number; lng: number; zoneLabel?: string; weight?: number }
+): Record<string, DriverFinishProfile> {
+  const current = getSavedDriverFinishTargets(routeType);
+  const drv = normalizeDriverName(driverName);
+  if (!drv || !isValidCoordinate(target.lat, target.lng)) return current;
+
+  current[drv] = {
+    driverName: drv,
+    lat: Number(target.lat),
+    lng: Number(target.lng),
+    zoneLabel: target.zoneLabel || inferMonterreyZoneLabel(Number(target.lat), Number(target.lng)),
+    sampleDays: 1,
+    source: 'custom',
+    weight: target.weight ?? 1.0,
+  };
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(getFinishStorageKey(routeType), JSON.stringify(current));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return current;
+}
+
+/**
+ * Clears a custom finish target so the driver falls back to historical telemetry learning.
+ */
+export function clearDriverFinishTarget(
+  routeType: 'Matutina' | 'Vespertina',
+  driverName: string
+): Record<string, DriverFinishProfile> {
+  const current = getSavedDriverFinishTargets(routeType);
+  const drv = normalizeDriverName(driverName);
+  delete current[drv];
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(getFinishStorageKey(routeType), JSON.stringify(current));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return current;
+}
 
 export interface DriverRouteSuggestion {
   driverName: string;
@@ -31,6 +168,7 @@ export interface DriverRouteSuggestion {
   routeGeometry: [number, number][]; // Exact real-street [lat, lng][] polyline
   legs: OSRMLegDetail[];
   maneuverCount: number;
+  finishProfile?: DriverFinishProfile;
 }
 
 export interface RouteComparisonMetrics {
@@ -71,6 +209,8 @@ export interface AISuggestionResult {
 export interface TelemetryIntelligence {
   clientAffinity: Record<string, Record<string, number>>; // clientKey -> DRIVER -> normalized [0..1]
   driverZoneCentroids: Record<string, { lat: number; lng: number; weight: number }>;
+  /** Per-driver learned finish endpoint/direction for this specific shift (Matutina vs Vespertina) */
+  driverFinishHistory: Record<string, DriverFinishProfile>;
   recentDrivers: string[];
   analyzedDaysCount: number;
   analyzedSnapshotsCount: number;
@@ -182,12 +322,12 @@ export function buildTelemetryIntelligence(
     return true;
   });
 
-  // Group by route_date; within each day merge client -> latest driver assignment
+  // Group by route_date; within each day merge client -> latest driver assignment & routeOrder
   const byDate = new Map<
     string,
     {
       dateMs: number;
-      clients: Map<string, { driver: string; lat: number; lng: number }>;
+      clients: Map<string, { driver: string; lat: number; lng: number; routeOrder: number }>;
       drivers: Set<string>;
     }
   >();
@@ -216,10 +356,12 @@ export function buildTelemetryIntelligence(
       const cKey = normalizeClientKey(c.name || c.id);
       const drv = normalizeDriverName(c.driver || c.driver_name);
       if (!cKey || !drv || drv === 'SIN ASIGNAR') continue;
+      const rawOrder = Number(c.routeOrder ?? c.orden);
       dayBucket.clients.set(cKey, {
         driver: drv,
         lat: Number(c.lat) || 0,
         lng: Number(c.lng) || 0,
+        routeOrder: Number.isFinite(rawOrder) && rawOrder > 0 && rawOrder < 9000 ? rawOrder : 9999,
       });
       dayBucket.drivers.add(drv);
     }
@@ -228,6 +370,10 @@ export function buildTelemetryIntelligence(
   // Raw weighted tallies with exponential recency decay
   const rawAffinity: Record<string, Record<string, number>> = {};
   const zoneAccum: Record<string, { latSum: number; lngSum: number; wSum: number }> = {};
+  const finishAccum: Record<
+    string,
+    { latSum: number; lngSum: number; wSum: number; sampleDays: number }
+  > = {};
 
   const nowMs = referenceDate.getTime();
   const sortedDays = Array.from(byDate.entries()).sort((a, b) => b[1].dateMs - a[1].dateMs);
@@ -236,6 +382,11 @@ export function buildTelemetryIntelligence(
     const daysAgo = Math.max(0, (nowMs - day.dateMs) / (1000 * 60 * 60 * 24));
     // Half-life ~8.6 days, minimum floor 0.15 so older consistent history still contributes gently
     const decayWeight = Math.max(0.15, Math.exp(-0.08 * daysAgo));
+
+    const stopsByDriverToday = new Map<
+      string,
+      Array<{ lat: number; lng: number; routeOrder: number }>
+    >();
 
     for (const [cKey, info] of day.clients.entries()) {
       if (!rawAffinity[cKey]) rawAffinity[cKey] = {};
@@ -248,7 +399,41 @@ export function buildTelemetryIntelligence(
         zoneAccum[info.driver].latSum += info.lat * decayWeight;
         zoneAccum[info.driver].lngSum += info.lng * decayWeight;
         zoneAccum[info.driver].wSum += decayWeight;
+
+        if (!stopsByDriverToday.has(info.driver)) {
+          stopsByDriverToday.set(info.driver, []);
+        }
+        stopsByDriverToday.get(info.driver)!.push({
+          lat: info.lat,
+          lng: info.lng,
+          routeOrder: info.routeOrder,
+        });
       }
+    }
+
+    // Extract where each driver FINISHED their shift on this day (highest valid routeOrder)
+    for (const [drv, list] of stopsByDriverToday.entries()) {
+      const orderedStops = list
+        .filter((s) => s.routeOrder < 9000)
+        .sort((a, b) => a.routeOrder - b.routeOrder);
+      if (orderedStops.length < 2) continue;
+
+      const lastStop = orderedStops[orderedStops.length - 1];
+      if (!finishAccum[drv]) {
+        finishAccum[drv] = { latSum: 0, lngSum: 0, wSum: 0, sampleDays: 0 };
+      }
+      // Weight the final stop strongly (1.0) and second-to-last gently (0.35) for smooth direction stability
+      finishAccum[drv].latSum += lastStop.lat * decayWeight;
+      finishAccum[drv].lngSum += lastStop.lng * decayWeight;
+      finishAccum[drv].wSum += decayWeight;
+      if (orderedStops.length >= 3) {
+        const prevStop = orderedStops[orderedStops.length - 2];
+        const prevW = decayWeight * 0.35;
+        finishAccum[drv].latSum += prevStop.lat * prevW;
+        finishAccum[drv].lngSum += prevStop.lng * prevW;
+        finishAccum[drv].wSum += prevW;
+      }
+      finishAccum[drv].sampleDays += 1;
     }
   }
 
@@ -274,6 +459,23 @@ export function buildTelemetryIntelligence(
     }
   }
 
+  const driverFinishHistory: Record<string, DriverFinishProfile> = {};
+  for (const [drv, acc] of Object.entries(finishAccum)) {
+    if (acc.wSum > 0 && acc.sampleDays > 0) {
+      const fLat = acc.latSum / acc.wSum;
+      const fLng = acc.lngSum / acc.wSum;
+      driverFinishHistory[drv] = {
+        driverName: drv,
+        lat: fLat,
+        lng: fLng,
+        zoneLabel: inferMonterreyZoneLabel(fLat, fLng),
+        sampleDays: acc.sampleDays,
+        source: 'history',
+        weight: 0.85,
+      };
+    }
+  }
+
   // Most recent day's active drivers (prefer a day with >=2 drivers if available)
   const recentFullDay = sortedDays.find(([, d]) => d.drivers.size >= 2) || sortedDays[0];
   const recentDrivers = recentFullDay ? Array.from(recentFullDay[1].drivers).sort() : [];
@@ -281,9 +483,29 @@ export function buildTelemetryIntelligence(
   return {
     clientAffinity,
     driverZoneCentroids,
+    driverFinishHistory,
     recentDrivers,
     analyzedDaysCount: sortedDays.length,
     analyzedSnapshotsCount: filtered.length,
+  };
+}
+
+/**
+ * Loads combined driver finish profiles for a given shift (custom pinned zone > historical telemetry).
+ */
+export async function loadDriverFinishProfiles(
+  routeType: 'Matutina' | 'Vespertina',
+  preloadedTelemetry?: any[]
+): Promise<Record<string, DriverFinishProfile>> {
+  const snapshots =
+    preloadedTelemetry !== undefined
+      ? preloadedTelemetry
+      : await fetchTelemetryHistory(routeType, 250);
+  const intel = buildTelemetryIntelligence(snapshots, routeType);
+  const customTargets = getSavedDriverFinishTargets(routeType);
+  return {
+    ...intel.driverFinishHistory,
+    ...customTargets,
   };
 }
 
@@ -551,6 +773,8 @@ export async function generateAISmartDistribution(params: {
   mode?: OptimizationMode;
   endAtStart?: boolean;
   driverColors?: Record<string, string>;    // DRIVER_NAME -> hex color
+  /** Optional explicit per-driver finish targets (overrides saved/historical finish direction) */
+  driverFinishTargets?: Record<string, DriverFinishProfile>;
   preloadedTelemetry?: any[];               // Optional pre-fetched telemetry (great for tests/fast recalcs)
   skipGeometry?: boolean;                   // Optional skip GeoJSON polyline fetch for ultra-fast headless runs
   onProgress?: (stage: string, pct: number) => void;
@@ -563,6 +787,7 @@ export async function generateAISmartDistribution(params: {
     mode = 'balanced',
     endAtStart = false,
     driverColors = {},
+    driverFinishTargets: explicitFinishTargets,
     preloadedTelemetry,
     skipGeometry = false,
     onProgress,
@@ -629,25 +854,56 @@ export async function generateAISmartDistribution(params: {
     }
   }
 
-  onProgress?.('Analizando historial de rutas y preparando red vial...', 15);
+  onProgress?.('Analizando historial de rutas y direcciones habituales...', 15);
 
-  // 1. Fetch route-specific telemetry & full directed OSRM road matrix IN PARALLEL!
-  const matrixPoints = [
+  // 1. Fetch route-specific telemetry first so we can embed each driver's real finish destination
+  //    (e.g. Brayan -> Santa Catarina) directly into the single OSRM directed matrix call!
+  const telemetrySnapshots =
+    preloadedTelemetry !== undefined
+      ? preloadedTelemetry
+      : await fetchTelemetryHistory(routeType, 250);
+
+  // 2. Build clean recency-weighted telemetry intelligence (includes historical finish directions per shift!)
+  const intel = buildTelemetryIntelligence(telemetrySnapshots, routeType);
+
+  // Merge finish profiles: explicit override > saved custom target for this shift > learned telemetry history
+  const savedFinishTargets = getSavedDriverFinishTargets(routeType);
+  const mergedFinishProfiles: Record<string, DriverFinishProfile> = {
+    ...intel.driverFinishHistory,
+    ...savedFinishTargets,
+    ...(explicitFinishTargets || {}),
+  };
+
+  // Build OSRM matrix points: [Base, ...validClients, ...activeDriverFinishNodes]
+  const matrixPoints: Array<{ lat: number; lng: number }> = [
     { lat: baseLat, lng: baseLng },
     ...validClients.map((c) => ({ lat: Number(c.lat), lng: Number(c.lng) })),
   ];
 
-  const [telemetrySnapshots, osrmMatrix] = await Promise.all([
-    preloadedTelemetry !== undefined
-      ? Promise.resolve(preloadedTelemetry)
-      : fetchTelemetryHistory(routeType, 250),
-    fetchFullOSRMMatrix(matrixPoints),
-  ]);
+  const vrpFinishTargets: Record<
+    string,
+    { matrixIdx: number; lat: number; lng: number; weight?: number }
+  > = {};
+  if (!endAtStart) {
+    for (const drv of activeDrivers) {
+      const profile = mergedFinishProfiles[drv];
+      if (profile && isValidCoordinate(profile.lat, profile.lng)) {
+        const mIdx = matrixPoints.length;
+        matrixPoints.push({ lat: profile.lat, lng: profile.lng });
+        vrpFinishTargets[drv] = {
+          matrixIdx: mIdx,
+          lat: profile.lat,
+          lng: profile.lng,
+          weight: profile.weight ?? (profile.source === 'custom' ? 1.0 : 0.85),
+        };
+      }
+    }
+  }
 
-  onProgress?.('Optimizando zonas, cruces y sentidos de calles con motor VRP...', 45);
+  onProgress?.('Consultando matriz vial real (calles, cruces y sentidos)...', 30);
+  const osrmMatrix = await fetchFullOSRMMatrix(matrixPoints);
 
-  // 2. Build clean recency-weighted telemetry intelligence
-  const intel = buildTelemetryIntelligence(telemetrySnapshots, routeType);
+  onProgress?.('Optimizando zonas, cruces y sentidos de calles con motor VRP...', 50);
 
   // 3. Parse manual feedback + merge explicit UI pins
   const feedbackConstraints = parseCustomFeedback(customFeedback, validClients, activeDrivers);
@@ -698,6 +954,7 @@ export async function generateAISmartDistribution(params: {
     extraSecPerBag: DEFAULT_EXTRA_SEC_PER_BAG,
     maxStopsByDriver: feedbackConstraints.maxStopsByDriver,
     driverZoneCentroids: intel.driverZoneCentroids,
+    driverFinishTargets: vrpFinishTargets,
   });
 
   onProgress?.('Trazando geometría exacta de calles reales para cada chofer...', 75);
@@ -733,6 +990,7 @@ export async function generateAISmartDistribution(params: {
           routeGeometry: [],
           legs: [],
           maneuverCount: 0,
+          finishProfile: mergedFinishProfiles[dName],
         };
       }
 
@@ -830,6 +1088,7 @@ export async function generateAISmartDistribution(params: {
         routeGeometry,
         legs,
         maneuverCount,
+        finishProfile: mergedFinishProfiles[dName],
       };
     })
   );
@@ -937,6 +1196,14 @@ export async function generateAISmartDistribution(params: {
     insights.push(
       `Se detectaron ${osrmMatrix.unreachablePairs} tramos sin conexión vial directa en el mapa y se manejaron con penalización segura.`
     );
+  }
+
+  const orientedDrivers = Object.keys(vrpFinishTargets);
+  if (orientedDrivers.length > 0 && !endAtStart) {
+    const labels = orientedDrivers
+      .map((d) => `${d} → ${mergedFinishProfiles[d]?.zoneLabel || 'destino habitual'}`)
+      .join(', ');
+    insights.push(`Orientación de cierre aplicada (${routeType}): ${labels}.`);
   }
 
   if (Object.keys(mergedPins).length > 0) {
@@ -1167,4 +1434,298 @@ export async function reassignClientAndReoptimize(
       optimizedTimeSpreadMin: timeSpreadMin,
     },
   };
+}
+
+/**
+ * Shared helper that recalculates aggregate KPIs & before/after savings across all drivers.
+ */
+function recomputeAggregateMetrics(
+  baseResult: AISuggestionResult,
+  updatedRoutes: DriverRouteSuggestion[]
+): AISuggestionResult {
+  const totalDistanceKm =
+    Math.round(updatedRoutes.reduce((s, r) => s + r.totalDistanceKm, 0) * 10) / 10;
+  const totalDriveMin = updatedRoutes.reduce((s, r) => s + r.driveTimeMin, 0);
+  const nonEmptyTimes = updatedRoutes
+    .filter((r) => r.clients.length > 0)
+    .map((r) => r.estimatedTimeMin);
+  const timeSpreadMin =
+    nonEmptyTimes.length > 1 ? Math.max(...nonEmptyTimes) - Math.min(...nonEmptyTimes) : 0;
+  const avgTime =
+    nonEmptyTimes.length > 0 ? nonEmptyTimes.reduce((s, x) => s + x, 0) / nonEmptyTimes.length : 0;
+  const balanceScore =
+    avgTime > 0 ? Math.max(0, Math.min(100, Math.round(100 * (1 - timeSpreadMin / (avgTime * 1.5))))) : 100;
+
+  return {
+    ...baseResult,
+    driverRoutes: updatedRoutes,
+    totalDistanceKm,
+    totalDriveMin,
+    timeSpreadMin,
+    balanceScore,
+    comparison: {
+      ...baseResult.comparison,
+      optimizedTotalKm: totalDistanceKm,
+      savedKm: baseResult.comparison.hasBaseline
+        ? Math.round((baseResult.comparison.currentTotalKm - totalDistanceKm) * 10) / 10
+        : 0,
+      savedKmPct:
+        baseResult.comparison.hasBaseline && baseResult.comparison.currentTotalKm > 0
+          ? Math.round(
+              ((baseResult.comparison.currentTotalKm - totalDistanceKm) /
+                baseResult.comparison.currentTotalKm) *
+                1000
+            ) / 10
+          : 0,
+      optimizedDriveMin: totalDriveMin,
+      savedDriveMin: baseResult.comparison.hasBaseline
+        ? baseResult.comparison.currentDriveMin - totalDriveMin
+        : 0,
+      optimizedTimeSpreadMin: timeSpreadMin,
+    },
+  };
+}
+
+/**
+ * Applies an explicit manual stop order for one driver (from map tap-to-sequence, reverse,
+ * move up/down, or drag-and-drop), recalculating the exact real OSRM street geometry & leg ETAs.
+ */
+export async function applyManualDriverOrder(
+  currentResult: AISuggestionResult,
+  driverName: string,
+  orderedClientIds: string[]
+): Promise<AISuggestionResult> {
+  const targetRoute = currentResult.driverRoutes.find((r) => r.driverName === driverName);
+  if (!targetRoute) return currentResult;
+
+  const clientMap = new Map<string, any>(targetRoute.clients.map((c) => [String(c.id), c]));
+  const reorderedRaw: any[] = [];
+  const seen = new Set<string>();
+  for (const id of orderedClientIds) {
+    const c = clientMap.get(String(id));
+    if (c && !seen.has(String(id))) {
+      reorderedRaw.push(c);
+      seen.add(String(id));
+    }
+  }
+  // Append any remaining clients that weren't in orderedClientIds
+  for (const c of targetRoute.clients) {
+    if (!seen.has(String(c.id))) {
+      reorderedRaw.push(c);
+    }
+  }
+
+  const valid = reorderedRaw.filter((c) => isValidCoordinate(c.lat, c.lng));
+  const invalid = reorderedRaw.filter((c) => !isValidCoordinate(c.lat, c.lng));
+
+  const { lat: baseLat, lng: baseLng } = currentResult.baseCoords;
+  const endAtStart = currentResult.endAtStart;
+
+  if (valid.length === 0) {
+    return currentResult;
+  }
+
+  const waypoints = [
+    { lat: baseLat, lng: baseLng },
+    ...valid.map((c) => ({ lat: Number(c.lat), lng: Number(c.lng) })),
+    ...(endAtStart ? [{ lat: baseLat, lng: baseLng }] : []),
+  ];
+
+  const geo = await fetchOSRMRouteGeometry(waypoints);
+  const legs = geo.legs;
+
+  let cumulativeSec = 0;
+  const annotatedValid = valid.map((c, idx) => {
+    const leg = legs[idx];
+    const legDriveSec = leg?.durationSeconds || 0;
+    const legDistM = leg?.distanceMeters || 0;
+    cumulativeSec += legDriveSec + (idx > 0 ? DEFAULT_SERVICE_SEC_PER_STOP : 0);
+    return {
+      ...c,
+      driver: driverName,
+      routeOrder: idx + 1,
+      hasValidCoords: true,
+      distFromPrevKm: Math.round((legDistM / 1000) * 10) / 10,
+      etaFromPrevMin: Math.max(1, Math.round(legDriveSec / 60)),
+      cumulativeEtaMin: Math.round(cumulativeSec / 60),
+      legStreetSummary: leg?.summary || '',
+    };
+  });
+
+  const annotatedInvalid = invalid.map((c, idx) => ({
+    ...c,
+    driver: driverName,
+    routeOrder: annotatedValid.length + idx + 1,
+    hasValidCoords: false,
+  }));
+
+  const finalClients = [...annotatedValid, ...annotatedInvalid];
+  const serviceSec = valid.reduce(
+    (s, c) =>
+      s + DEFAULT_SERVICE_SEC_PER_STOP + Math.max(0, (Number(c.bags) || 1) - 1) * DEFAULT_EXTRA_SEC_PER_BAG,
+    0
+  );
+  const driveTimeMin = Math.round(geo.totalDurationSeconds / 60);
+  const serviceTimeMin = Math.round(serviceSec / 60);
+
+  const updatedRoute: DriverRouteSuggestion = {
+    ...targetRoute,
+    clients: finalClients,
+    totalDistanceKm: Math.round((geo.totalDistanceMeters / 1000) * 10) / 10,
+    driveTimeMin,
+    serviceTimeMin,
+    estimatedTimeMin: driveTimeMin + serviceTimeMin,
+    osrmSource: geo.source,
+    routeGeometry: geo.coordinates,
+    legs,
+    maneuverCount: legs.reduce((s, l) => s + (l.maneuverCount || 0), 0),
+  };
+
+  const updatedRoutes = currentResult.driverRoutes.map((r) =>
+    r.driverName === driverName ? updatedRoute : r
+  );
+  return recomputeAggregateMetrics(currentResult, updatedRoutes);
+}
+
+/**
+ * Re-optimizes a single driver's route with optional fixed First stop, fixed Last stop,
+ * partial locked prefix (for map tap-to-order "auto-completar resto"), or custom finish zone!
+ */
+export async function reoptimizeDriverWithAnchor(
+  currentResult: AISuggestionResult,
+  driverName: string,
+  anchor: {
+    fixedFirstId?: string;
+    fixedLastId?: string;
+    lockedPrefixIds?: string[];
+    finishTarget?: { lat: number; lng: number; zoneLabel?: string; weight?: number };
+  }
+): Promise<AISuggestionResult> {
+  const targetRoute = currentResult.driverRoutes.find((r) => r.driverName === driverName);
+  if (!targetRoute) return currentResult;
+
+  const valid = targetRoute.clients.filter((c) => isValidCoordinate(c.lat, c.lng));
+  const invalid = targetRoute.clients.filter((c) => !isValidCoordinate(c.lat, c.lng));
+  if (valid.length <= 1) return currentResult;
+
+  const { lat: baseLat, lng: baseLng } = currentResult.baseCoords;
+  const endAtStart = currentResult.endAtStart;
+  const returnWeight = endAtStart ? 1.0 : 0.15;
+
+  // Handle partial locked prefix (e.g. user tapped stops #1, #2, #3 on map and clicked "Auto-completar resto")
+  if (anchor.lockedPrefixIds && anchor.lockedPrefixIds.length > 0) {
+    const prefixSet = new Set(anchor.lockedPrefixIds.map(String));
+    const prefixClients = anchor.lockedPrefixIds
+      .map((id) => valid.find((c) => String(c.id) === String(id)))
+      .filter(Boolean);
+    const remaining = valid.filter((c) => !prefixSet.has(String(c.id)));
+
+    if (remaining.length === 0) {
+      return applyManualDriverOrder(
+        currentResult,
+        driverName,
+        [...prefixClients, ...invalid].map((c) => String(c.id))
+      );
+    }
+
+    const lastPrefix = prefixClients[prefixClients.length - 1];
+    const startPt = lastPrefix ? { lat: Number(lastPrefix.lat), lng: Number(lastPrefix.lng) } : { lat: baseLat, lng: baseLng };
+    const pts = [startPt, ...remaining.map((c) => ({ lat: Number(c.lat), lng: Number(c.lng) }))];
+    let finishMatIdx: number | undefined;
+    const finishToUse = anchor.finishTarget || targetRoute.finishProfile;
+    if (!endAtStart && finishToUse && isValidCoordinate(finishToUse.lat, finishToUse.lng)) {
+      finishMatIdx = pts.length;
+      pts.push({ lat: finishToUse.lat, lng: finishToUse.lng });
+    }
+
+    const mat = await fetchFullOSRMMatrix(pts);
+    const costM = mat.durations.map((row, i) =>
+      row.map((dur, j) => dur + 0.03 * (mat.distances[i]?.[j] ?? 0))
+    );
+    const optRem = solveAsymmetricIntraTSP(
+      remaining.map((_, i) => i),
+      costM,
+      remaining.map((_, i) => i + 1),
+      false,
+      returnWeight,
+      finishMatIdx !== undefined
+        ? { finishTarget: { matrixIdx: finishMatIdx, weight: finishToUse?.weight ?? 0.9 } }
+        : undefined
+    );
+    const finalOrderIds = [
+      ...prefixClients.map((c) => String(c.id)),
+      ...optRem.map((i) => String(remaining[i].id)),
+      ...invalid.map((c) => String(c.id)),
+    ];
+    return applyManualDriverOrder(currentResult, driverName, finalOrderIds);
+  }
+
+  // Standard single-driver optimization with optional fixedFirst, fixedLast, or finishTarget
+  const pts = [
+    { lat: baseLat, lng: baseLng },
+    ...valid.map((c) => ({ lat: Number(c.lat), lng: Number(c.lng) })),
+  ];
+  let finishMatIdx: number | undefined;
+  const finishToUse = anchor.finishTarget;
+  if (!endAtStart && finishToUse && isValidCoordinate(finishToUse.lat, finishToUse.lng)) {
+    finishMatIdx = pts.length;
+    pts.push({ lat: finishToUse.lat, lng: finishToUse.lng });
+  }
+
+  const mat = await fetchFullOSRMMatrix(pts);
+  const costM = mat.durations.map((row, i) =>
+    row.map((dur, j) => dur + 0.03 * (mat.distances[i]?.[j] ?? 0))
+  );
+
+  const fixedFirstIdx = anchor.fixedFirstId
+    ? valid.findIndex((c) => String(c.id) === String(anchor.fixedFirstId))
+    : -1;
+  const fixedLastIdx = anchor.fixedLastId
+    ? valid.findIndex((c) => String(c.id) === String(anchor.fixedLastId))
+    : -1;
+
+  const optIdx = solveAsymmetricIntraTSP(
+    valid.map((_, i) => i),
+    costM,
+    valid.map((_, i) => i + 1),
+    endAtStart,
+    returnWeight,
+    {
+      fixedFirst: fixedFirstIdx >= 0 ? fixedFirstIdx : undefined,
+      fixedLast: fixedLastIdx >= 0 ? fixedLastIdx : undefined,
+      finishTarget:
+        finishMatIdx !== undefined
+          ? { matrixIdx: finishMatIdx, weight: finishToUse?.weight ?? 1.0 }
+          : undefined,
+    }
+  );
+
+  const orderedIds = [
+    ...optIdx.map((i) => String(valid[i].id)),
+    ...invalid.map((c) => String(c.id)),
+  ];
+
+  const updated = await applyManualDriverOrder(currentResult, driverName, orderedIds);
+
+  if (anchor.finishTarget) {
+    const newProfile: DriverFinishProfile = {
+      driverName,
+      lat: anchor.finishTarget.lat,
+      lng: anchor.finishTarget.lng,
+      zoneLabel:
+        anchor.finishTarget.zoneLabel ||
+        inferMonterreyZoneLabel(anchor.finishTarget.lat, anchor.finishTarget.lng),
+      sampleDays: 1,
+      source: 'custom',
+      weight: anchor.finishTarget.weight ?? 1.0,
+    };
+    return {
+      ...updated,
+      driverRoutes: updated.driverRoutes.map((r) =>
+        r.driverName === driverName ? { ...r, finishProfile: newProfile } : r
+      ),
+    };
+  }
+
+  return updated;
 }

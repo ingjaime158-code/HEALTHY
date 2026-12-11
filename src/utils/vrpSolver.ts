@@ -47,6 +47,12 @@ export interface VRPSolveOptions {
   extraSecPerBag?: number;     // Default 20s per extra bag
   maxStopsByDriver?: Record<string, number>;
   driverZoneCentroids?: Record<string, { lat: number; lng: number; weight: number }>;
+  /**
+   * Optional per-driver real-road finish destination (e.g. driver's home / habitual end zone for this shift).
+   * `matrixIdx` points to a virtual destination node in `distances`/`durations` so the route
+   * naturally terminates heading toward that destination using real OSRM street directions.
+   */
+  driverFinishTargets?: Record<string, { matrixIdx: number; lat: number; lng: number; weight?: number }>;
   lnsIterations?: number;
 }
 
@@ -251,27 +257,61 @@ export function solveMaxWeightAssignment(weights: number[][]): number[] {
   return assignment;
 }
 
+export interface IntraTSPOptions {
+  /** Optional real-road destination node in `costMatrix` that the route should finish heading toward */
+  finishTarget?: { matrixIdx: number; weight: number };
+  /** Optional index inside `superStopIndices` locked as the first delivery stop */
+  fixedFirst?: number;
+  /** Optional index inside `superStopIndices` locked as the last delivery stop */
+  fixedLast?: number;
+}
+
 /**
  * Optimizes a single driver's directed route sequence (Asymmetric TSP) using:
- * - Multi-start (current sequence + Nearest Neighbor + Cheapest Directed Insertion)
+ * - Multi-start (current sequence + Nearest Neighbor + Cheapest Directed Insertion + Reversed)
  * - Or-opt (1, 2, 3) segment relocations (preserving one-way street flow!)
  * - Directed 2-Opt (full asymmetric cost validation!)
  * - Node Swap
+ * Supports per-driver finish-direction targets (e.g. driver living in Santa Catarina) and optional fixed first/last stops.
  */
 export function solveAsymmetricIntraTSP(
   superStopIndices: number[],
   costMatrix: number[][],
   superStopToMatrixIdx: number[],
   endAtStart: boolean,
-  returnWeight: number
+  returnWeight: number,
+  options?: IntraTSPOptions
 ): number[] {
   const m = superStopIndices.length;
   if (m <= 1) return [...superStopIndices];
+
+  const finishTarget = !endAtStart ? options?.finishTarget : undefined;
+  const fixedFirst =
+    options?.fixedFirst !== undefined && superStopIndices.includes(options.fixedFirst)
+      ? options.fixedFirst
+      : undefined;
+  const fixedLast =
+    options?.fixedLast !== undefined &&
+    options.fixedLast !== fixedFirst &&
+    superStopIndices.includes(options.fixedLast)
+      ? options.fixedLast
+      : undefined;
 
   const edge = (a: number, b: number): number => {
     const ma = a === -1 ? 0 : superStopToMatrixIdx[a];
     const mb = b === -1 ? 0 : superStopToMatrixIdx[b];
     return costMatrix[ma][mb];
+  };
+
+  // Terminal cost after the last stop: return to depot if closed, or drive toward driver's finish target if set
+  const endCost = (lastNode: number): number => {
+    if (lastNode === -1) return 0;
+    if (endAtStart) return edge(lastNode, -1);
+    if (finishTarget) {
+      const mLast = superStopToMatrixIdx[lastNode];
+      return finishTarget.weight * (costMatrix[mLast]?.[finishTarget.matrixIdx] ?? 0);
+    }
+    return returnWeight > 0 ? returnWeight * edge(lastNode, -1) : 0;
   };
 
   const seqCost = (seq: number[]): number => {
@@ -280,19 +320,29 @@ export function solveAsymmetricIntraTSP(
     for (let i = 0; i < seq.length - 1; i++) {
       total += edge(seq[i], seq[i + 1]);
     }
-    if (endAtStart) {
-      total += edge(seq[seq.length - 1], -1);
-    } else if (returnWeight > 0) {
-      total += returnWeight * edge(seq[seq.length - 1], -1);
-    }
+    total += endCost(seq[seq.length - 1]);
     return total;
   };
 
-  // Construction 1: Directed Nearest Neighbor
+  const startMinIdx = fixedFirst !== undefined ? 1 : 0;
+  const endMaxLen = fixedLast !== undefined ? m - 1 : m; // movable slice is [startMinIdx, endMaxLen)
+
+  const enforceAnchors = (seq: number[]): number[] => {
+    let out = seq.filter((x) => x !== fixedFirst && x !== fixedLast);
+    if (fixedFirst !== undefined) out = [fixedFirst, ...out];
+    if (fixedLast !== undefined) out = [...out, fixedLast];
+    return out;
+  };
+
+  // Construction 1: Directed Nearest Neighbor (respecting anchors)
   const buildNN = (): number[] => {
-    const unv = new Set(superStopIndices);
+    const unv = new Set(superStopIndices.filter((x) => x !== fixedFirst && x !== fixedLast));
     const out: number[] = [];
     let cur = -1;
+    if (fixedFirst !== undefined) {
+      out.push(fixedFirst);
+      cur = fixedFirst;
+    }
     while (unv.size > 0) {
       let best = -1;
       let bestC = Infinity;
@@ -307,40 +357,45 @@ export function solveAsymmetricIntraTSP(
       unv.delete(best);
       cur = best;
     }
+    if (fixedLast !== undefined) out.push(fixedLast);
     return out;
   };
 
-  // Construction 2: Directed Cheapest Insertion
+  // Construction 2: Directed Cheapest Insertion (respecting finish target & anchors)
   const buildCI = (): number[] => {
-    const unv = [...superStopIndices];
-    // Start with closest to depot
-    let firstIdx = 0;
-    let firstC = Infinity;
-    for (let i = 0; i < unv.length; i++) {
-      const c = edge(-1, unv[i]);
-      if (c < firstC) {
-        firstC = c;
-        firstIdx = i;
+    const unv = superStopIndices.filter((x) => x !== fixedFirst && x !== fixedLast);
+    const out: number[] = [];
+    if (fixedFirst !== undefined) out.push(fixedFirst);
+    if (fixedLast !== undefined) out.push(fixedLast);
+
+    if (out.length === 0 && unv.length > 0) {
+      let firstIdx = 0;
+      let firstC = Infinity;
+      for (let i = 0; i < unv.length; i++) {
+        const c = edge(-1, unv[i]) + endCost(unv[i]);
+        if (c < firstC) {
+          firstC = c;
+          firstIdx = i;
+        }
       }
+      out.push(unv.splice(firstIdx, 1)[0]);
     }
-    const out = [unv.splice(firstIdx, 1)[0]];
 
     while (unv.length > 0) {
       let bestUIdx = 0;
-      let bestPos = 0;
+      let bestPos = fixedFirst !== undefined ? 1 : 0;
       let bestDelta = Infinity;
+
+      const minPos = fixedFirst !== undefined ? 1 : 0;
+      const maxPos = fixedLast !== undefined ? out.length - 1 : out.length;
 
       for (let ui = 0; ui < unv.length; ui++) {
         const u = unv[ui];
-        for (let pos = 0; pos <= out.length; pos++) {
+        for (let pos = minPos; pos <= maxPos; pos++) {
           const prev = pos === 0 ? -1 : out[pos - 1];
           let delta: number;
           if (pos === out.length) {
-            if (endAtStart) {
-              delta = edge(prev, u) + edge(u, -1) - edge(prev, -1);
-            } else {
-              delta = edge(prev, u) + returnWeight * (edge(u, -1) - edge(prev, -1));
-            }
+            delta = edge(prev, u) + endCost(u) - endCost(prev);
           } else {
             const next = out[pos];
             delta = edge(prev, u) + edge(u, next) - edge(prev, next);
@@ -360,7 +415,7 @@ export function solveAsymmetricIntraTSP(
   };
 
   const polish = (init: number[]): number[] => {
-    let best = [...init];
+    let best = enforceAnchors(init);
     let bestC = seqCost(best);
     let improved = true;
     let iter = 0;
@@ -369,42 +424,35 @@ export function solveAsymmetricIntraTSP(
       improved = false;
       iter++;
 
-      // 1. Or-opt (lengths 1, 2, 3) with exact O(1) delta evaluation
+      // 1. Or-opt (lengths 1, 2, 3) with exact O(1) delta evaluation respecting finishTarget & anchors
       for (const len of [1, 2, 3]) {
-        if (best.length < len + 1) continue;
-        for (let i = 0; i <= best.length - len; i++) {
+        if (endMaxLen - startMinIdx < len + 1) continue;
+        for (let i = startMinIdx; i <= endMaxLen - len; i++) {
           const segFirst = best[i];
           const segLast = best[i + len - 1];
           const beforeI = i === 0 ? -1 : best[i - 1];
-          const afterSeg = i + len < best.length ? best[i + len] : -2; // -2 means end of route
+          const afterSeg = i + len < best.length ? best[i + len] : -2;
 
-          // Removal delta
           let removeDelta: number;
           if (afterSeg === -2) {
-            const endFactor = endAtStart ? 1 : returnWeight;
-            removeDelta =
-              -edge(beforeI, segFirst) -
-              endFactor * edge(segLast, -1) +
-              (beforeI === -1 ? 0 : endFactor * edge(beforeI, -1));
+            removeDelta = -edge(beforeI, segFirst) - endCost(segLast) + endCost(beforeI);
           } else {
             removeDelta = -edge(beforeI, segFirst) - edge(segLast, afterSeg) + edge(beforeI, afterSeg);
           }
 
           const remLen = best.length - len;
-          for (let j = 0; j <= remLen; j++) {
+          const minIns = startMinIdx;
+          const maxIns = fixedLast !== undefined ? remLen - 1 : remLen;
+
+          for (let j = minIns; j <= maxIns; j++) {
             if (j === i) continue;
-            // Map insertion index j in the shortened array back to elements
             const getRem = (idx: number) => (idx < i ? best[idx] : best[idx + len]);
             const prevJ = j === 0 ? -1 : getRem(j - 1);
             const nextJ = j < remLen ? getRem(j) : -2;
 
             let insertDelta: number;
             if (nextJ === -2) {
-              const endFactor = endAtStart ? 1 : returnWeight;
-              insertDelta =
-                edge(prevJ, segFirst) +
-                endFactor * edge(segLast, -1) -
-                (prevJ === -1 ? 0 : endFactor * edge(prevJ, -1));
+              insertDelta = edge(prevJ, segFirst) + endCost(segLast) - endCost(prevJ);
             } else {
               insertDelta = edge(prevJ, segFirst) + edge(segLast, nextJ) - edge(prevJ, nextJ);
             }
@@ -425,8 +473,8 @@ export function solveAsymmetricIntraTSP(
       if (improved) continue;
 
       // 2. Directed 2-Opt (full asymmetric verification of reversed segment)
-      for (let i = 0; i < best.length - 1; i++) {
-        for (let j = i + 1; j < best.length; j++) {
+      for (let i = startMinIdx; i < endMaxLen - 1; i++) {
+        for (let j = i + 1; j < endMaxLen; j++) {
           const cand = [
             ...best.slice(0, i),
             ...best.slice(i, j + 1).reverse(),
@@ -445,8 +493,8 @@ export function solveAsymmetricIntraTSP(
       if (improved) continue;
 
       // 3. Node Swap
-      for (let i = 0; i < best.length - 1; i++) {
-        for (let j = i + 1; j < best.length; j++) {
+      for (let i = startMinIdx; i < endMaxLen - 1; i++) {
+        for (let j = i + 1; j < endMaxLen; j++) {
           const cand = [...best];
           const tmp = cand[i];
           cand[i] = cand[j];
@@ -466,7 +514,12 @@ export function solveAsymmetricIntraTSP(
     return best;
   };
 
-  const candidates = [polish(superStopIndices), polish(buildNN()), polish(buildCI())];
+  const candidates = [
+    polish(superStopIndices),
+    polish([...superStopIndices].reverse()),
+    polish(buildNN()),
+    polish(buildCI()),
+  ];
   let winner = candidates[0];
   let winnerCost = seqCost(winner);
   for (let k = 1; k < candidates.length; k++) {
@@ -497,6 +550,7 @@ export function solveAsymmetricVRP(options: VRPSolveOptions): VRPSolveResult {
     extraSecPerBag = 20,
     maxStopsByDriver = {},
     driverZoneCentroids = {},
+    driverFinishTargets = {},
     lnsIterations = 45,
   } = options;
 
@@ -1210,9 +1264,26 @@ export function solveAsymmetricVRP(options: VRPSolveOptions): VRPSolveResult {
           zoneBonus = 4.0 / (1 + distKm / 5.0);
         }
 
+        // 3. Finish-target corridor alignment bonus (e.g. driver living in Santa Catarina prefers corridor touching San Pedro/Santa Catarina!)
+        let finishBonus = 0;
+        const finishTarget = driverFinishTargets[dName];
+        if (finishTarget && seq.length > 0) {
+          let closestKm = Infinity;
+          for (const ssIdx of seq) {
+            const dKm = haversineMetersRaw(
+              superStops[ssIdx].lat,
+              superStops[ssIdx].lng,
+              finishTarget.lat,
+              finishTarget.lng
+            ) / 1000;
+            if (dKm < closestKm) closestKm = dKm;
+          }
+          finishBonus = 3.5 / (1 + closestKm / 6.0);
+        }
+
         // Tiny deterministic tie-breaker by corridor polar angle so unassigned drivers get stable geographic order
         const bearingTieBreaker = (Math.atan2(cLng - depotLng, cLat - depotLat) + Math.PI) * 1e-4 * (dIdx + 1);
-        scoreMatrix[rIdx][dIdx] = clientAffinitySum * 10 + zoneBonus + bearingTieBreaker;
+        scoreMatrix[rIdx][dIdx] = clientAffinitySum * 10 + zoneBonus + finishBonus + bearingTieBreaker;
       }
     }
 
@@ -1220,8 +1291,30 @@ export function solveAsymmetricVRP(options: VRPSolveOptions): VRPSolveResult {
     driverForSlot = assignment.map((dIdx) => activeDrivers[dIdx]);
   }
 
+  // --- PHASE F: ORIENT EACH DRIVER'S ROUTE TOWARD THEIR LEARNED / CONFIGURED FINISH DESTINATION ---
+  // For example, if Brayan lives in Santa Catarina (or historically finishes West in Matutina),
+  // his real-street sequence is oriented smoothly to end closest to Santa Catarina!
+  const orientedSlotRoutes: number[][] = finalSlotRoutes.map((seq, rIdx) => {
+    const dName = driverForSlot[rIdx];
+    const finishTarget = !endAtStart ? driverFinishTargets[dName] : undefined;
+    if (!finishTarget || seq.length <= 1) return seq;
+    return solveAsymmetricIntraTSP(
+      seq,
+      costMatrix,
+      superStopToMatrixIdx,
+      false,
+      returnWeight,
+      {
+        finishTarget: {
+          matrixIdx: finishTarget.matrixIdx,
+          weight: finishTarget.weight ?? 0.85,
+        },
+      }
+    );
+  });
+
   // --- BUILD STRUCTURED OUTPUT ---
-  const routeOutputs: VRPRouteOutput[] = finalSlotRoutes.map((seq, rIdx) => {
+  const routeOutputs: VRPRouteOutput[] = orientedSlotRoutes.map((seq, rIdx) => {
     const driverName = driverForSlot[rIdx];
     const expandedStopIds: string[] = [];
     const expandedMatrixIndices: number[] = [];

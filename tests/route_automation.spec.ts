@@ -1,9 +1,15 @@
 import { test, expect } from '@playwright/test';
-import { solveAsymmetricVRP, solveMaxWeightAssignment } from '../src/utils/vrpSolver';
+import {
+  solveAsymmetricIntraTSP,
+  solveAsymmetricVRP,
+  solveMaxWeightAssignment,
+} from '../src/utils/vrpSolver';
 import {
   buildTelemetryIntelligence,
   detectRecommendedDrivers,
   getOperationalDateMexico,
+  inferMonterreyZoneLabel,
+  MONTERREY_FINISH_ZONES,
   parseCustomFeedback,
 } from '../src/services/api/aiRouteService';
 import { calculateMatrixRouteDistance, solveTSPWithMatrix } from '../src/utils/routeOptimizer';
@@ -154,5 +160,84 @@ test.describe('Automated Route Distribution Engine (VRP + Telemetry)', () => {
       false
     );
     expect(res.route[0].id).toBe('1');
+  });
+
+  test('Learns per-shift historical finish direction separately for Matutina vs Vespertina', () => {
+    const refDate = new Date('2026-12-10T18:00:00Z');
+    const snapshots = [
+      {
+        created_at: '2026-12-09T13:00:00Z',
+        route_date: '2026-12-09',
+        route_type: 'Matutina',
+        clients_data: [
+          { name: 'Stop Guadalupe', driver: 'BRAYAN', routeOrder: 1, lat: 25.6768, lng: -100.23 },
+          { name: 'Stop Centro', driver: 'BRAYAN', routeOrder: 2, lat: 25.6866, lng: -100.3161 },
+          { name: 'Stop Santa Catarina', driver: 'BRAYAN', routeOrder: 3, lat: 25.6733, lng: -100.4581 },
+        ],
+      },
+      {
+        created_at: '2026-12-09T20:00:00Z',
+        route_date: '2026-12-09',
+        route_type: 'Vespertina',
+        clients_data: [
+          { name: 'Stop Centro', driver: 'BRAYAN', routeOrder: 1, lat: 25.6866, lng: -100.3161 },
+          { name: 'Stop Guadalupe', driver: 'BRAYAN', routeOrder: 2, lat: 25.6768, lng: -100.21 },
+        ],
+      },
+    ];
+
+    const matIntel = buildTelemetryIntelligence(snapshots, 'Matutina', refDate);
+    const vespIntel = buildTelemetryIntelligence(snapshots, 'Vespertina', refDate);
+
+    expect(matIntel.driverFinishHistory.BRAYAN).toBeTruthy();
+    expect(matIntel.driverFinishHistory.BRAYAN.lng).toBeLessThan(-100.39);
+    expect(vespIntel.driverFinishHistory.BRAYAN).toBeTruthy();
+    expect(vespIntel.driverFinishHistory.BRAYAN.zoneLabel).toBe('Guadalupe');
+    expect(inferMonterreyZoneLabel(25.6733, -100.4581)).toBe('Santa Catarina');
+  });
+
+  test('VRP orients driver route toward their finish target (e.g. Brayan -> Santa Catarina) and respects fixed anchors', () => {
+    const santaCatarina = MONTERREY_FINISH_ZONES.find((z) => z.id === 'santa-catarina')!;
+    // Nodes: 0=Base, 1=Guadalupe (East), 2=Centro (Mid), 3=San Pedro (West near Santa Catarina), 4=Santa Catarina Finish
+    const pts = [
+      BASE,
+      { lat: 25.6768, lng: -100.21 },
+      { lat: 25.6866, lng: -100.3161 },
+      { lat: 25.6573, lng: -100.38 },
+      { lat: santaCatarina.lat, lng: santaCatarina.lng },
+    ];
+    const dist = pts.map((a, i) =>
+      pts.map((b, j) =>
+        i === j ? 0 : Math.hypot((a.lat - b.lat) * 111000, (a.lng - b.lng) * 100000)
+      )
+    );
+    const dur = dist.map((r) => r.map((m) => m / 10));
+
+    const res = solveAsymmetricVRP({
+      depotLat: BASE.lat,
+      depotLng: BASE.lng,
+      activeDrivers: ['BRAYAN'],
+      distances: dist,
+      durations: dur,
+      stops: [
+        { id: 'guadalupe', matrixIdx: 1, lat: pts[1].lat, lng: pts[1].lng },
+        { id: 'centro', matrixIdx: 2, lat: pts[2].lat, lng: pts[2].lng },
+        { id: 'san-pedro', matrixIdx: 3, lat: pts[3].lat, lng: pts[3].lng },
+      ],
+      driverFinishTargets: {
+        BRAYAN: { matrixIdx: 4, lat: santaCatarina.lat, lng: santaCatarina.lng, weight: 1.0 },
+      },
+      endAtStart: false,
+    });
+
+    // Must finish at San Pedro (closest to Brayan's home in Santa Catarina)!
+    expect(res.routes[0].stopIds[res.routes[0].stopIds.length - 1]).toBe('san-pedro');
+
+    // Fixed anchor test: force Guadalupe as last stop
+    const costM = dur.map((r, i) => r.map((t, j) => t + 0.03 * dist[i][j]));
+    const anchored = solveAsymmetricIntraTSP([0, 1, 2], costM, [1, 2, 3], false, 0.15, {
+      fixedLast: 0,
+    });
+    expect(anchored[anchored.length - 1]).toBe(0);
   });
 });
