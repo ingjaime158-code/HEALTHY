@@ -6,8 +6,6 @@ import { solveTSP, solveTSPWithMatrix } from '../utils/routeOptimizer';
 import { AIRouteSuggestionModal } from '../components/AIRouteSuggestionModal';
 import {
   AISuggestionResult,
-  generateAISmartDistribution,
-  detectRecommendedDrivers,
   getOperationalDateMexico,
 } from '../services/api/aiRouteService';
 import { fetchFullOSRMMatrix } from '../services/osrmService';
@@ -194,7 +192,6 @@ const ClientManager: React.FC = () => {
   const [isSyncingSheets, setIsSyncingSheets] = useState<boolean>(false);
   const [isDistributing, setIsDistributing] = useState<boolean>(false);
   const [isAiModalOpen, setIsAiModalOpen] = useState<boolean>(false);
-  const [isAutoDistributing, setIsAutoDistributing] = useState<boolean>(false);
   const [aiModalInitialResult, setAiModalInitialResult] = useState<AISuggestionResult | null>(null);
   const [aiModalAlreadyApplied, setAiModalAlreadyApplied] = useState<boolean>(false);
   const [lastDistributionBackup, setLastDistributionBackup] = useState<{
@@ -1931,12 +1928,10 @@ const ClientManager: React.FC = () => {
   };
 
   /**
-   * TRUE 1-CLICK AUTOMATED ROUTE DISTRIBUTION:
-   * Auto-detects active drivers -> calculates full OSRM real-street asymmetric VRP
-   * (streets, crossings, one-way directions, balanced times) -> saves to Supabase ->
-   * distributes all driver Google Sheets & syncs Master Sheet -> opens real-street map summary with Undo!
+   * Opens the Auto-Reparto selector so the operator explicitly chooses which registered drivers
+   * will cover the active shift (Matutina / Vespertina) before calculating & distributing.
    */
-  const handleOneClickAutoDistribute = async () => {
+  const handleOpenAutoDistribute = () => {
     const activeClients = parsedClients.filter(
       c => c.routeType === selectedRoute && c.isActive
     );
@@ -1946,75 +1941,9 @@ const ClientManager: React.FC = () => {
       return;
     }
 
-    const recommendedDrivers = detectRecommendedDrivers({
-      clients: activeClients,
-      systemDrivers,
-      routeType: selectedRoute
-    });
-
-    if (recommendedDrivers.length === 0) {
-      // Open configurator if no drivers are configured yet
-      setAiModalInitialResult(null);
-      setAiModalAlreadyApplied(false);
-      setIsAiModalOpen(true);
-      showFeedbackToast('ℹ Selecciona los repartidores activos para iniciar la distribución automática.');
-      return;
-    }
-
-    setIsAutoDistributing(true);
-    try {
-      showFeedbackToast(
-        `⚡ [1/3] Calculando calles reales, cruces y sentidos para ${activeClients.length} clientes (${recommendedDrivers.length} choferes)...`
-      );
-
-      const driverColors: Record<string, string> = {};
-      systemDrivers.forEach(d => {
-        if (d.name && d.colorHex) {
-          driverColors[d.name.trim().toUpperCase()] = d.colorHex;
-        }
-      });
-
-      const result = await generateAISmartDistribution({
-        clients: activeClients,
-        activeDrivers: recommendedDrivers,
-        routeType: selectedRoute,
-        startLat: selectedOriginCoords.lat,
-        startLng: selectedOriginCoords.lng,
-        mode: 'balanced',
-        endAtStart: isClosedRoute,
-        driverColors,
-        onProgress: (stage) => {
-          showFeedbackToast(`⚡ ${stage}`);
-        }
-      });
-
-      showFeedbackToast('💾 [2/3] Guardando asignaciones y distribuyendo hojas de reparto...');
-      const { updatedCount, distributedDrivers, unconfiguredDrivers } =
-        await applySuggestionToSystem(result, { distributeSheets: true });
-
-      const savingsLabel =
-        result.comparison.hasBaseline && result.comparison.savedKm > 0
-          ? ` • Ahorro: -${result.comparison.savedKm} km`
-          : '';
-      const uncfgLabel =
-        unconfiguredDrivers.length > 0
-          ? ` (Sin hoja: ${unconfiguredDrivers.join(', ')})`
-          : '';
-
-      showFeedbackToast(
-        `✅ ¡Ruta ${selectedRoute} repartida en 1-Click! ${updatedCount} clientes en ${distributedDrivers} hojas • ${result.totalDistanceKm} km reales${savingsLabel}${uncfgLabel}`
-      );
-
-      // Open interactive real-street summary modal (already applied, with 1-click Undo & fine-tune)
-      setAiModalInitialResult(result);
-      setAiModalAlreadyApplied(true);
-      setIsAiModalOpen(true);
-    } catch (err: any) {
-      console.error('[ClientManager] Error in 1-Click Auto-Distribute:', err);
-      showFeedbackToast(`❌ ${err?.message || 'Error durante el reparto automático 1-Click.'}`);
-    } finally {
-      setIsAutoDistributing(false);
-    }
+    setAiModalInitialResult(null);
+    setAiModalAlreadyApplied(false);
+    setIsAiModalOpen(true);
   };
 
   /**
@@ -2640,44 +2569,22 @@ const ClientManager: React.FC = () => {
                     </span>
                   </button>
 
-                  {/* 2A. Auto-Repartir Ruta 1-Click (Motor VRP + OSRM Calles Reales) */}
+                  {/* 2. Auto-Repartir Ruta (Seleccionar choferes del turno -> Calcular y Repartir con Calles Reales) */}
                   <button
-                    onClick={handleOneClickAutoDistribute}
-                    disabled={isAutoDistributing || isDistributing}
-                    aria-label="Auto-Repartir 1-Click"
-                    title="Repartir y optimizar TODA la ruta automáticamente en 1-Click usando calles reales, cruces y sentidos (OSRM + VRP)"
+                    onClick={handleOpenAutoDistribute}
+                    disabled={isDistributing}
+                    aria-label="Auto-Repartir Ruta"
+                    title="Selecciona los choferes de este turno y reparte automáticamente con calles reales, cruces y sentidos (OSRM + VRP)"
                     className={`group relative flex items-center justify-center gap-1.5 h-9 px-3 border rounded-xl transition-all shrink-0 font-black text-[11px] tracking-wide ${
-                      isAutoDistributing
-                        ? 'bg-slate-200 border-slate-300 text-slate-500 cursor-wait'
+                      isDistributing
+                        ? 'bg-slate-200 border-slate-300 text-slate-500 cursor-not-allowed'
                         : 'bg-gradient-to-r from-emerald-600 via-teal-600 to-indigo-600 border-indigo-400 text-white hover:from-emerald-500 hover:to-indigo-500 hover:border-indigo-300 hover:-translate-y-0.5 active:scale-95 shadow-md shadow-emerald-600/25 cursor-pointer'
                     }`}
                   >
-                    <span className={`material-symbols-outlined text-[18px] ${isAutoDistributing ? 'animate-spin' : ''}`}>
-                      {isAutoDistributing ? 'sync' : 'bolt'}
-                    </span>
-                    <span className="hidden sm:inline whitespace-nowrap">
-                      {isAutoDistributing ? 'Repartiendo...' : 'Auto-Repartir 1-Click'}
-                    </span>
+                    <span className="material-symbols-outlined text-[18px]">bolt</span>
+                    <span className="hidden sm:inline whitespace-nowrap">Auto-Repartir</span>
                     <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white opacity-0 shadow-md transition-opacity group-hover:opacity-100 z-30">
-                      {isAutoDistributing ? 'Optimizando calles reales...' : 'Reparto Automático 1-Click (Calles Reales)'}
-                    </span>
-                  </button>
-
-                  {/* 2B. Configurar / Previsualizar Reparto IA */}
-                  <button
-                    onClick={() => {
-                      setAiModalInitialResult(null);
-                      setAiModalAlreadyApplied(false);
-                      setIsAiModalOpen(true);
-                    }}
-                    disabled={isAutoDistributing}
-                    aria-label="Configurar y Previsualizar Rutas IA"
-                    title="Configurar choferes, previsualizar calles reales y ajustar antes de repartir"
-                    className="group relative flex items-center justify-center w-9 h-9 border rounded-xl transition-all bg-gradient-to-r from-indigo-50 to-teal-50 border-indigo-200/90 text-indigo-700 hover:from-indigo-100 hover:to-teal-100 hover:border-indigo-300 hover:-translate-y-0.5 active:scale-95 shadow-sm shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    <span className="material-symbols-outlined text-[19px]">psychology</span>
-                    <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white opacity-0 shadow-md transition-opacity group-hover:opacity-100 z-30">
-                      Configurar / Previsualizar IA
+                      Auto-Repartir {selectedRoute} (Elegir choferes y optimizar)
                     </span>
                   </button>
 
@@ -4224,17 +4131,25 @@ const ClientManager: React.FC = () => {
                 ? ` (Sin hoja: ${unconfiguredDrivers.join(', ')})`
                 : '';
 
+            const savingsLabel =
+              suggestion.comparison.hasBaseline && suggestion.comparison.savedKm > 0
+                ? ` • Ahorro: -${suggestion.comparison.savedKm} km`
+                : '';
+
             showFeedbackToast(
               opts.distributeSheets
-                ? `✅ ¡Rutas aplicadas y distribuidas! ${updatedCount} clientes asignados en ${distributedDrivers} hojas${uncfgMsg}.`
+                ? `✅ ¡Ruta ${selectedRoute} repartida! ${updatedCount} clientes en ${distributedDrivers} hojas • ${suggestion.totalDistanceKm} km reales${savingsLabel}${uncfgMsg}.`
                 : `✅ ¡Rutas guardadas en BD! Actualizadas ${updatedCount} asignaciones.`
             );
             setAiModalInitialResult(suggestion);
             setAiModalAlreadyApplied(true);
-            setIsAiModalOpen(false);
+            if (!opts.keepOpenAsSummary) {
+              setIsAiModalOpen(false);
+            }
           } catch (err: any) {
             console.error('[ClientManager] Error implementing optimized route:', err);
             showFeedbackToast(`❌ ${err?.message || 'Error al implementar las rutas optimizadas.'}`);
+            throw err;
           }
         }}
         clients={parsedClients.filter(c => c.routeType === selectedRoute && c.isActive)}

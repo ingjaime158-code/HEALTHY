@@ -44,7 +44,7 @@ interface AIRouteSuggestionModalProps {
   onClose: () => void;
   onImplement: (
     suggestion: AISuggestionResult,
-    options: { distributeSheets: boolean }
+    options: { distributeSheets: boolean; keepOpenAsSummary?: boolean }
   ) => Promise<void> | void;
   clients: any[];
   routeType: 'Matutina' | 'Vespertina';
@@ -52,24 +52,44 @@ interface AIRouteSuggestionModalProps {
   systemDrivers?: DriverMeta[];
   startLat?: number;
   startLng?: number;
-  /** Optional precomputed result (used to display the result of 1-Click Auto-Distribute immediately) */
+  /** Optional precomputed result (used to display the result immediately) */
   initialResult?: AISuggestionResult | null;
-  /** True when initialResult was already applied & distributed via 1-Click */
+  /** True when initialResult was already applied & distributed */
   alreadyApplied?: boolean;
-  /** Optional undo handler when opened after 1-Click Auto-Distribute */
+  /** Optional undo handler when opened after applying */
   onUndoApplied?: () => Promise<void> | void;
 }
 
-const DEFAULT_DRIVERS_FALLBACK = [
-  'BRAYAN',
-  'ALVARO',
-  'NIDIA',
-  'LUIS',
-  'MIRIAM',
-  'TONY',
-  'KARLA',
-  'ANGELES',
-];
+const getDriversStorageKey = (routeType: 'Matutina' | 'Vespertina') =>
+  `hd_auto_route_drivers_${routeType}`;
+
+function loadSavedDriversForRoute(
+  routeType: 'Matutina' | 'Vespertina',
+  registeredPool: string[]
+): string[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(getDriversStorageKey(routeType));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const poolSet = new Set(registeredPool);
+    return parsed
+      .map((d) => String(d).trim().toUpperCase())
+      .filter((d) => d && poolSet.has(d));
+  } catch {
+    return [];
+  }
+}
+
+function saveDriversForRoute(routeType: 'Matutina' | 'Vespertina', drivers: string[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(getDriversStorageKey(routeType), JSON.stringify(drivers));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
   isOpen,
@@ -87,13 +107,12 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
 }) => {
   const [step, setStep] = useState<1 | 2>(1);
   const [selectedDrivers, setSelectedDrivers] = useState<string[]>([]);
-  const [driverCount, setDriverCount] = useState<number>(5);
-  const [customDriverInput, setCustomDriverInput] = useState<string>('');
   const [optimizationMode, setOptimizationMode] = useState<OptimizationMode>('balanced');
   const [endAtStart, setEndAtStart] = useState<boolean>(false);
   const [distributeSheetsOnApply, setDistributeSheetsOnApply] = useState<boolean>(true);
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [loadingAction, setLoadingAction] = useState<'preview' | 'distribute' | null>(null);
   const [progressStage, setProgressStage] = useState<string>('');
   const [progressPct, setProgressPct] = useState<number>(0);
   const [isApplying, setIsApplying] = useState<boolean>(false);
@@ -101,6 +120,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
   const [isUndoing, setIsUndoing] = useState<boolean>(false);
   const [aiResult, setAiResult] = useState<AISuggestionResult | null>(null);
   const [hasUnsavedEdits, setHasUnsavedEdits] = useState<boolean>(false);
+  const [localApplied, setLocalApplied] = useState<boolean>(false);
 
   const [osrmHealth, setOsrmHealth] = useState<OSRMHealthStatus | null>(null);
   const [showFeedbackInput, setShowFeedbackInput] = useState<boolean>(false);
@@ -118,12 +138,25 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
     return map;
   }, [systemDrivers]);
 
+  // STRICTLY ONLY drivers registered in the system (no hardcoded fallback names)
   const driverPool = useMemo(() => {
-    const normalizedAvailable = (allAvailableDrivers || [])
+    const fromSystem = (systemDrivers || [])
+      .map((d) => d.name.trim().toUpperCase())
+      .filter(Boolean);
+    const fromProp = (allAvailableDrivers || [])
       .map((d) => d.trim().toUpperCase())
       .filter(Boolean);
-    return Array.from(new Set([...normalizedAvailable, ...DEFAULT_DRIVERS_FALLBACK]));
-  }, [allAvailableDrivers]);
+    const registered: string[] = Array.from(new Set<string>(fromSystem.length > 0 ? fromSystem : fromProp));
+    // Sort: drivers with configured sheet for this routeType first, then alphabetically
+    return registered.sort((a, b) => {
+      const metaA = systemDrivers.find((d) => d.name.trim().toUpperCase() === a);
+      const metaB = systemDrivers.find((d) => d.name.trim().toUpperCase() === b);
+      const hasA = routeType === 'Matutina' ? Boolean(metaA?.morningSheetUrl) : Boolean(metaA?.eveningSheetUrl);
+      const hasB = routeType === 'Matutina' ? Boolean(metaB?.morningSheetUrl) : Boolean(metaB?.eveningSheetUrl);
+      if (hasA !== hasB) return hasA ? -1 : 1;
+      return a.localeCompare(b);
+    });
+  }, [systemDrivers, allAvailableDrivers, routeType]);
 
   // Initialize state whenever modal opens
   useEffect(() => {
@@ -134,6 +167,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
     setActiveDriverTab('all');
     setHasUnsavedEdits(false);
     setDistributeSheetsOnApply(true);
+    setLocalApplied(Boolean(alreadyApplied));
 
     // Check live OSRM health badge
     checkOSRMStatus().then(setOsrmHealth).catch(() => {});
@@ -142,67 +176,56 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
       setAiResult(initialResult);
       const resDrivers = initialResult.driverRoutes.map((r) => r.driverName);
       setSelectedDrivers(resDrivers);
-      setDriverCount(resDrivers.length);
       setOptimizationMode(initialResult.mode || 'balanced');
       setEndAtStart(Boolean(initialResult.endAtStart));
       setStep(2);
     } else {
       setAiResult(null);
       setStep(1);
-      const recommended = detectRecommendedDrivers({
-        clients,
-        systemDrivers,
-        routeType,
-      });
-      const initial =
-        recommended.length > 0
-          ? recommended
-          : driverPool.slice(0, Math.min(5, driverPool.length));
-      setSelectedDrivers(initial);
-      setDriverCount(initial.length);
+      // 1. First prefer last drivers explicitly chosen by the user for THIS routeType
+      const saved = loadSavedDriversForRoute(routeType, driverPool);
+      if (saved.length > 0) {
+        setSelectedDrivers(saved);
+      } else {
+        // 2. Otherwise pre-select only drivers currently assigned to active clients on THIS route
+        //    (intersected with registered drivers in the system)
+        const poolSet = new Set(driverPool);
+        const currentlyAssigned = detectRecommendedDrivers({
+          clients,
+          systemDrivers: [],
+          routeType,
+        }).filter((d) => poolSet.has(d));
+        setSelectedDrivers(currentlyAssigned);
+      }
     }
   }, [isOpen, initialResult, routeType]);
 
   if (!isOpen) return null;
 
+  const isCurrentlyApplied = Boolean(alreadyApplied || localApplied);
+
   const handleToggleDriver = (driverName: string) => {
-    if (selectedDrivers.includes(driverName)) {
-      const updated = selectedDrivers.filter((d) => d !== driverName);
-      setSelectedDrivers(updated);
-      setDriverCount(updated.length);
-    } else {
-      const updated = [...selectedDrivers, driverName];
-      setSelectedDrivers(updated);
-      setDriverCount(updated.length);
-    }
+    setSelectedDrivers((prev) =>
+      prev.includes(driverName)
+        ? prev.filter((d) => d !== driverName)
+        : [...prev, driverName]
+    );
   };
 
-  const handleCountChange = (newCount: number) => {
-    const validCount = Math.max(1, Math.min(12, newCount));
-    setDriverCount(validCount);
-    if (validCount <= driverPool.length) {
-      setSelectedDrivers(driverPool.slice(0, validCount));
-    }
-  };
-
-  const handleAddCustomDriver = () => {
-    if (!customDriverInput.trim()) return;
-    const nameUpper = customDriverInput.trim().toUpperCase();
-    if (!selectedDrivers.includes(nameUpper)) {
-      const updated = [...selectedDrivers, nameUpper];
-      setSelectedDrivers(updated);
-      setDriverCount(updated.length);
-    }
-    setCustomDriverInput('');
-  };
-
-  const handleGenerateAISuggestion = async (feedbackOverride?: string) => {
+  const handleGenerateAISuggestion = async (
+    options?: { feedbackOverride?: string; autoApplyAndDistribute?: boolean }
+  ) => {
     if (selectedDrivers.length === 0) {
-      alert('Por favor selecciona al menos un repartidor activo.');
+      alert('Por favor selecciona al menos un repartidor dado de alta para esta ruta.');
       return;
     }
 
+    const autoDistribute = Boolean(options?.autoApplyAndDistribute);
+    // Remember chosen drivers for this routeType so next time they are pre-selected!
+    saveDriversForRoute(routeType, selectedDrivers);
+
     setIsLoading(true);
+    setLoadingAction(autoDistribute ? 'distribute' : 'preview');
     setProgressStage('Conectando con red vial real (OSRM)...');
     setProgressPct(10);
     try {
@@ -212,24 +235,38 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
         routeType,
         startLat,
         startLng,
-        customFeedback: feedbackOverride !== undefined ? feedbackOverride : userFeedbackText,
+        customFeedback:
+          options?.feedbackOverride !== undefined ? options.feedbackOverride : userFeedbackText,
         mode: optimizationMode,
         endAtStart,
         driverColors: driverColorsMap,
         onProgress: (stage, pct) => {
           setProgressStage(stage);
-          setProgressPct(pct);
+          setProgressPct(autoDistribute ? Math.min(80, Math.round(pct * 0.8)) : pct);
         },
       });
       setAiResult(result);
-      setHasUnsavedEdits(true);
+
+      if (autoDistribute) {
+        setProgressStage('Guardando asignaciones y distribuyendo hojas de reparto...');
+        setProgressPct(90);
+        await onImplement(result, { distributeSheets: true, keepOpenAsSummary: true });
+        setLocalApplied(true);
+        setHasUnsavedEdits(false);
+        setProgressPct(100);
+      } else {
+        setLocalApplied(false);
+        setHasUnsavedEdits(true);
+      }
+
       setActiveDriverTab('all');
       setStep(2);
-    } catch (err) {
+    } catch (err: any) {
       console.error('[AIRouteSuggestionModal] Error calculating optimized route:', err);
-      alert('Ocurrió un error al calcular la distribución optimizada.');
+      alert(err?.message || 'Ocurrió un error al calcular o repartir las rutas.');
     } finally {
       setIsLoading(false);
+      setLoadingAction(null);
     }
   };
 
@@ -293,7 +330,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                 <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold">
                   {routeType}
                 </span>
-                {alreadyApplied && !hasUnsavedEdits && (
+                {isCurrentlyApplied && !hasUnsavedEdits && (
                   <span className="text-xs px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" /> Aplicada y Distribuida
                   </span>
@@ -356,97 +393,96 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                 </div>
               </div>
 
-              {/* Driver Count Control */}
-              <div className="bg-slate-800/50 p-4 sm:p-5 rounded-xl border border-slate-700/60 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <div>
-                  <label className="text-sm font-semibold text-slate-200 block">
-                    ¿Cuántos repartidores trabajan en este turno?
-                  </label>
-                  <span className="text-xs text-slate-400">
-                    Promedio estimado: ~{Math.round(clients.length / Math.max(1, selectedDrivers.length || 1))}{' '}
-                    clientes por chofer (balanceados por tiempo real de manejo)
-                  </span>
-                </div>
-                <div className="flex items-center space-x-3">
-                  <button
-                    onClick={() => handleCountChange(driverCount - 1)}
-                    className="w-10 h-10 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold text-lg flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    -
-                  </button>
-                  <span className="w-12 text-center text-2xl font-bold text-indigo-400">
-                    {selectedDrivers.length}
-                  </span>
-                  <button
-                    onClick={() => handleCountChange(driverCount + 1)}
-                    className="w-10 h-10 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold text-lg flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
+              {/* Registered System Drivers Selection */}
+              <div className="bg-slate-800/50 p-4 sm:p-5 rounded-xl border border-slate-700/60 space-y-3.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <label className="text-sm font-bold text-white flex items-center gap-2">
+                      <Users className="w-4 h-4 text-indigo-400" />
+                      Paso 1: Selecciona qué repartidores harán la ruta {routeType}
+                    </label>
+                    <span className="text-xs text-slate-400 block mt-0.5">
+                      {selectedDrivers.length > 0
+                        ? `${selectedDrivers.length} seleccionado(s) • Promedio ~${Math.round(clients.length / selectedDrivers.length)} clientes por chofer (se recordará para este turno)`
+                        : 'Marca los repartidores dados de alta que cubrirán este turno'}
+                    </span>
+                  </div>
 
-              {/* Driver Selection Chips */}
-              <div className="space-y-2.5">
-                <label className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-                  <Users className="w-4 h-4 text-indigo-400" />
-                  Repartidores activos (pre-detectados automáticamente):
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-                  {driverPool.map((driver) => {
-                    const isSelected = selectedDrivers.includes(driver);
-                    const meta = systemDrivers.find(
-                      (d) => d.name.trim().toUpperCase() === driver
-                    );
-                    const hasSheet =
-                      routeType === 'Matutina'
-                        ? Boolean(meta?.morningSheetUrl)
-                        : Boolean(meta?.eveningSheetUrl);
-                    return (
+                  {driverPool.length > 0 && (
+                    <div className="flex items-center gap-2 shrink-0">
                       <button
-                        key={driver}
-                        onClick={() => handleToggleDriver(driver)}
-                        className={`p-3 rounded-xl border font-medium text-sm flex items-center justify-between transition-all cursor-pointer ${
-                          isSelected
-                            ? 'bg-indigo-600/30 border-indigo-500 text-white shadow-lg shadow-indigo-500/10'
-                            : 'bg-slate-800/40 border-slate-700/60 text-slate-400 hover:border-slate-600 hover:text-slate-200'
-                        }`}
+                        type="button"
+                        onClick={() => setSelectedDrivers([...driverPool])}
+                        className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-700/80 hover:bg-slate-600 text-slate-200 transition-colors cursor-pointer"
                       >
-                        <div className="flex flex-col text-left">
-                          <span className="font-bold">{driver}</span>
-                          {hasSheet && (
-                            <span className="text-[10px] text-emerald-400/90 font-normal">
-                              Hoja lista
-                            </span>
-                          )}
-                        </div>
-                        {isSelected ? (
-                          <CheckCircle2 className="w-4 h-4 text-indigo-400 shrink-0" />
-                        ) : (
-                          <div className="w-4 h-4 rounded-full border border-slate-600 shrink-0" />
-                        )}
+                        Todos ({driverPool.length})
                       </button>
-                    );
-                  })}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDrivers([])}
+                        className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-900/80 hover:bg-slate-700 text-slate-400 hover:text-white transition-colors cursor-pointer"
+                      >
+                        Limpiar
+                      </button>
+                    </div>
+                  )}
                 </div>
-              </div>
 
-              {/* Add Custom Driver */}
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  placeholder="Agregar otro nombre de chofer..."
-                  value={customDriverInput}
-                  onChange={(e) => setCustomDriverInput(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleAddCustomDriver()}
-                  className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-sm focus:outline-none focus:border-indigo-500"
-                />
-                <button
-                  onClick={handleAddCustomDriver}
-                  className="px-4 py-2.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-sm font-medium transition-colors cursor-pointer"
-                >
-                  Agregar
-                </button>
+                {driverPool.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-700/50 text-amber-200 text-xs flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    No se encontraron repartidores dados de alta en el sistema. Regístralos primero en el catálogo de Repartidores.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                    {driverPool.map((driver) => {
+                      const isSelected = selectedDrivers.includes(driver);
+                      const meta = systemDrivers.find(
+                        (d) => d.name.trim().toUpperCase() === driver
+                      );
+                      const hasSheet =
+                        routeType === 'Matutina'
+                          ? Boolean(meta?.morningSheetUrl)
+                          : Boolean(meta?.eveningSheetUrl);
+                      const dotColor = meta?.colorHex || '#6366f1';
+
+                      return (
+                        <button
+                          key={driver}
+                          type="button"
+                          onClick={() => handleToggleDriver(driver)}
+                          className={`p-3 rounded-xl border font-medium text-sm flex items-center justify-between transition-all cursor-pointer ${
+                            isSelected
+                              ? 'bg-indigo-600/30 border-indigo-400 text-white shadow-lg shadow-indigo-500/15 ring-1 ring-indigo-400/40'
+                              : 'bg-slate-900/50 border-slate-700/60 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: dotColor }}
+                            />
+                            <div className="flex flex-col text-left min-w-0">
+                              <span className="font-bold truncate">{driver}</span>
+                              <span
+                                className={`text-[10px] font-normal truncate ${
+                                  hasSheet ? 'text-emerald-400/90' : 'text-amber-400/80'
+                                }`}
+                              >
+                                {hasSheet ? `Hoja ${routeType} lista` : `Sin hoja ${routeType}`}
+                              </span>
+                            </div>
+                          </div>
+                          {isSelected ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                          ) : (
+                            <div className="w-4 h-4 rounded-full border border-slate-600 shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Optimization Strategy & Return Type */}
@@ -539,24 +575,44 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                     </div>
                   )}
 
-                  <button
-                    onClick={() => handleGenerateAISuggestion()}
-                    disabled={isLoading || selectedDrivers.length === 0}
-                    className="w-full px-6 py-3.5 rounded-xl bg-gradient-to-r from-indigo-500 via-purple-600 to-emerald-500 hover:from-indigo-600 hover:to-emerald-600 text-white font-bold text-sm sm:text-base shadow-xl shadow-indigo-500/25 flex items-center justify-center gap-2.5 transition-all disabled:opacity-50 cursor-pointer"
-                  >
-                    {isLoading ? (
-                      <>
-                        <RefreshCw className="w-5 h-5 animate-spin" />
-                        Optimizando calles reales...
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="w-5 h-5" />
-                        Calcular Rutas Óptimas con Calles Reales
-                        <ChevronRight className="w-5 h-5" />
-                      </>
-                    )}
-                  </button>
+                  <div className="space-y-2 pt-1">
+                    <button
+                      onClick={() => handleGenerateAISuggestion({ autoApplyAndDistribute: true })}
+                      disabled={isLoading || selectedDrivers.length === 0 || clients.length === 0}
+                      className="w-full px-6 py-3.5 rounded-xl bg-gradient-to-r from-emerald-500 via-teal-500 to-indigo-600 hover:from-emerald-600 hover:to-indigo-700 text-white font-bold text-sm sm:text-base shadow-xl shadow-emerald-500/25 flex items-center justify-center gap-2.5 transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      {isLoading && loadingAction === 'distribute' ? (
+                        <>
+                          <RefreshCw className="w-5 h-5 animate-spin" />
+                          Calculando calles y repartiendo...
+                        </>
+                      ) : (
+                        <>
+                          <Zap className="w-5 h-5" />
+                          Calcular y Repartir Ahora ({selectedDrivers.length})
+                          <ChevronRight className="w-5 h-5" />
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      onClick={() => handleGenerateAISuggestion({ autoApplyAndDistribute: false })}
+                      disabled={isLoading || selectedDrivers.length === 0 || clients.length === 0}
+                      className="w-full px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600/80 text-slate-200 hover:text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      {isLoading && loadingAction === 'preview' ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          Generando vista previa...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-4 h-4 text-indigo-400" />
+                          Solo Previsualizar en Mapa antes de repartir
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -899,7 +955,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                       Cancelar
                     </button>
                     <button
-                      onClick={() => handleGenerateAISuggestion(userFeedbackText)}
+                      onClick={() => handleGenerateAISuggestion({ feedbackOverride: userFeedbackText, autoApplyAndDistribute: false })}
                       disabled={isLoading || !userFeedbackText.trim()}
                       className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
                     >
@@ -938,7 +994,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
 
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    {alreadyApplied && onUndoApplied && (
+                    {isCurrentlyApplied && onUndoApplied && (
                       <button
                         onClick={handleUndoClick}
                         disabled={isUndoing || isApplying}
@@ -957,7 +1013,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                       className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
                       <XCircle className="w-4 h-4 text-slate-400" />
-                      {alreadyApplied && !hasUnsavedEdits ? 'Cerrar' : 'Cancelar'}
+                      {isCurrentlyApplied && !hasUnsavedEdits ? 'Cerrar' : 'Cancelar'}
                     </button>
 
                     <button
@@ -969,7 +1025,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                       Reglas
                     </button>
 
-                    {(!alreadyApplied || hasUnsavedEdits) && (
+                    {(!isCurrentlyApplied || hasUnsavedEdits) && (
                       <button
                         onClick={handleApplyClick}
                         disabled={isApplying || isReassigning}
