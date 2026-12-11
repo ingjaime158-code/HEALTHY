@@ -4,7 +4,13 @@ import { getBusinesses, updateBusiness, updateBusinessesBatch, addBusiness, getD
 import { pushToGoogleSheets, fetchClientsFromGoogleSheet, distributeRoutesToGoogleSheets, deleteClientFromGoogleSheets } from '../services/googleSheetsService';
 import { solveTSP, solveTSPWithMatrix } from '../utils/routeOptimizer';
 import { AIRouteSuggestionModal } from '../components/AIRouteSuggestionModal';
-import { AISuggestionResult } from '../services/api/aiRouteService';
+import {
+  AISuggestionResult,
+  generateAISmartDistribution,
+  detectRecommendedDrivers,
+  getOperationalDateMexico,
+} from '../services/api/aiRouteService';
+import { fetchFullOSRMMatrix } from '../services/osrmService';
 declare const google: any;
 import { parseCsv } from '../utils/csvParser';
 import { calculateBagsForClient, calculateBagsBreakdown, calculateBagsFromPlans, getClientTiempos } from '../utils/bagCalculator';
@@ -188,6 +194,13 @@ const ClientManager: React.FC = () => {
   const [isSyncingSheets, setIsSyncingSheets] = useState<boolean>(false);
   const [isDistributing, setIsDistributing] = useState<boolean>(false);
   const [isAiModalOpen, setIsAiModalOpen] = useState<boolean>(false);
+  const [isAutoDistributing, setIsAutoDistributing] = useState<boolean>(false);
+  const [aiModalInitialResult, setAiModalInitialResult] = useState<AISuggestionResult | null>(null);
+  const [aiModalAlreadyApplied, setAiModalAlreadyApplied] = useState<boolean>(false);
+  const [lastDistributionBackup, setLastDistributionBackup] = useState<{
+    routeType: 'Matutina' | 'Vespertina';
+    snapshots: Business[];
+  } | null>(null);
 
   // Pagination States
   const [pageSize, setPageSize] = useState<number | 'ALL'>(50);
@@ -480,7 +493,7 @@ const ClientManager: React.FC = () => {
       return;
     }
 
-    showFeedbackToast(`⚡ Conectando con OSRM (Docker) en localhost:5000...`);
+    showFeedbackToast(`⚡ Optimizando secuencia con calles reales (OSRM)...`);
     setIsSavingRouteOrder(true);
 
     try {
@@ -489,29 +502,13 @@ const ClientManager: React.FC = () => {
         ...validStops.map(s => ({ lat: s.lat, lng: s.lng }))
       ];
 
-      const coordinatesStr = points.map(p => `${p.lng},${p.lat}`).join(';');
-      const url = `http://localhost:5000/table/v1/driving/${coordinatesStr}?annotations=distance`;
+      const osrmMatrix = await fetchFullOSRMMatrix(points);
+      // Composite directed cost (real driving duration + distance) respects one-way streets, turns & crossings
+      const compositeCostMatrix = osrmMatrix.durations.map((row, i) =>
+        row.map((dur, j) => dur + 0.03 * (osrmMatrix.distances[i]?.[j] ?? 0))
+      );
 
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          'Accept': 'application/json',
-        },
-        mode: 'cors'
-      });
-
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-
-      const data = await response.json();
-      if (data.code !== 'Ok' || !data.distances) {
-        throw new Error(`OSRM returned code: ${data.code}`);
-      }
-
-      const distanceMatrix = data.distances as number[][];
-
-      // Run TSP Solver with precalculated Matrix
+      // Run TSP Solver with precalculated directed real-road matrix
       const { route: optimizedRoute } = solveTSPWithMatrix(
         validStops.map(s => ({
           id: s.id,
@@ -519,7 +516,7 @@ const ClientManager: React.FC = () => {
           lat: s.lat,
           lng: s.lng
         })),
-        distanceMatrix,
+        compositeCostMatrix,
         isClosedRoute
       );
 
@@ -530,10 +527,16 @@ const ClientManager: React.FC = () => {
       ];
 
       setLocalOptimizeStops(newStops);
-      showFeedbackToast(`✅ ¡Ruta optimizada con OSRM (Docker) usando distancias viales reales!`);
+      const srcLabel =
+        osrmMatrix.source === 'osrm-local' || osrmMatrix.source === 'osrm-custom'
+          ? 'OSRM Docker Local (calles y sentidos reales)'
+          : osrmMatrix.source === 'osrm-remote'
+            ? 'OSRM En Línea (calles reales)'
+            : 'Estimación geográfica (OSRM offline)';
+      showFeedbackToast(`✅ ¡Ruta optimizada con ${srcLabel}!`);
     } catch (err: any) {
       console.error("OSRM optimization failed:", err);
-      showFeedbackToast(`❌ Docker OSRM offline. Ejecuta 'docker-compose up -d' en el puerto 5000.`);
+      showFeedbackToast(`❌ Error al optimizar ruta con OSRM.`);
     } finally {
       setIsSavingRouteOrder(false);
     }
@@ -591,25 +594,10 @@ const ClientManager: React.FC = () => {
               ...validStops.map(s => ({ lat: s.lat, lng: s.lng }))
             ];
 
-            const coordinatesStr = points.map(p => `${p.lng},${p.lat}`).join(';');
-            const url = `http://localhost:5000/table/v1/driving/${coordinatesStr}?annotations=distance`;
-
-            const response = await fetch(url, {
-              method: 'GET',
-              headers: { 'Accept': 'application/json' },
-              mode: 'cors'
-            });
-
-            if (!response.ok) {
-              throw new Error(`HTTP error! status: ${response.status}`);
-            }
-
-            const data = await response.json();
-            if (data.code !== 'Ok' || !data.distances) {
-              throw new Error(`OSRM returned code: ${data.code}`);
-            }
-
-            const distanceMatrix = data.distances as number[][];
+            const osrmMatrix = await fetchFullOSRMMatrix(points);
+            const compositeCostMatrix = osrmMatrix.durations.map((row, i) =>
+              row.map((dur, j) => dur + 0.03 * (osrmMatrix.distances[i]?.[j] ?? 0))
+            );
 
             const { route: optimizedRoute } = solveTSPWithMatrix(
               validStops.map(s => ({
@@ -618,7 +606,7 @@ const ClientManager: React.FC = () => {
                 lat: s.lat,
                 lng: s.lng
               })),
-              distanceMatrix,
+              compositeCostMatrix,
               isClosedRoute
             );
 
@@ -628,7 +616,7 @@ const ClientManager: React.FC = () => {
             ];
           } catch (osrmErr: any) {
             console.error(`OSRM optimization failed for ${driverName}:`, osrmErr);
-            showFeedbackToast(`❌ Docker OSRM offline. Ejecuta 'docker-compose up -d' en el puerto 5000.`);
+            showFeedbackToast(`❌ Error al optimizar calles reales para ${driverName}.`);
             failCount++;
             await new Promise(r => setTimeout(r, 600));
             continue;
@@ -705,7 +693,7 @@ const ClientManager: React.FC = () => {
           if (distSuccess) {
             try {
               const telemetryData = {
-                route_date: new Date().toLocaleDateString('sv-SE'),
+                route_date: getOperationalDateMexico(),
                 route_type: selectedRoute,
                 clients_data: clientsForDistribution.map((c, idx) => ({
                   id: newStops[idx].id,
@@ -848,7 +836,7 @@ const ClientManager: React.FC = () => {
           // Also save telemetry for this specific driver update
           try {
             const telemetryData = {
-              route_date: new Date().toLocaleDateString('sv-SE'),
+              route_date: getOperationalDateMexico(),
               route_type: selectedRoute,
               clients_data: clientsForDistribution.map((c, idx) => ({
                 id: localOptimizeStops[idx].id,
@@ -1732,13 +1720,22 @@ const ClientManager: React.FC = () => {
 
       showFeedbackToast(`🚀 Enviando datos de reparto a las hojas de ${distributions.length} choferes...`);
       
-      const success = await distributeRoutesToGoogleSheets(selectedRoute, distributions);
+      const success = await distributeRoutesToGoogleSheets(selectedRoute, distributions, {
+        syncMasterDrivers: true,
+        masterDriverAssignments: sortedActiveClients
+          .filter(c => c.driver && c.driver !== 'SIN ASIGNAR')
+          .map(c => ({
+            name: c.name,
+            driver: c.driver.trim().toUpperCase(),
+            routeOrder: c.routeOrder
+          }))
+      });
 
       if (success) {
         // Save telemetry snapshot of client distribution
         try {
           const telemetryData = {
-            route_date: new Date().toLocaleDateString('sv-SE'),
+            route_date: getOperationalDateMexico(),
             route_type: selectedRoute,
             clients_data: activeClientsForRoute.map(c => ({
               id: c.id,
@@ -1773,6 +1770,342 @@ const ClientManager: React.FC = () => {
       showFeedbackToast(`❌ Excepción al distribuir hojas de repartidores.`);
     } finally {
       setIsDistributing(false);
+    }
+  };
+
+  /**
+   * Persists an optimized VRP/AI route distribution into Supabase (with rollback backup),
+   * optionally distributes every driver's Google Sheet + Master Sheet in one atomic batch,
+   * and saves one clean operational telemetry snapshot.
+   */
+  const applySuggestionToSystem = async (
+    suggestion: AISuggestionResult,
+    options: { distributeSheets: boolean }
+  ): Promise<{ updatedCount: number; distributedDrivers: number; unconfiguredDrivers: string[] }> => {
+    const rawBusinesses = await getBusinesses();
+    const rawById = new Map<string, Business>(rawBusinesses.map((b: Business) => [b.id, b]));
+
+    const backupSnapshots: Business[] = [];
+    const aiBatchUpdates: Business[] = [];
+    let updatedCount = 0;
+
+    for (const dr of suggestion.driverRoutes) {
+      for (let i = 0; i < dr.clients.length; i++) {
+        const client = dr.clients[i];
+        const matchDb = rawById.get(client.id);
+        if (matchDb) {
+          backupSnapshots.push({ ...matchDb });
+          const updatedEmail = serializeClientProfile(matchDb.email, {
+            driver: dr.driverName,
+            routeOrder: i + 1,
+            [selectedRoute]: {
+              driver: dr.driverName,
+              routeOrder: i + 1
+            }
+          });
+          aiBatchUpdates.push(applyProfileToBusiness(matchDb, updatedEmail));
+          updatedCount++;
+        }
+      }
+    }
+
+    if (backupSnapshots.length > 0) {
+      setLastDistributionBackup({
+        routeType: selectedRoute,
+        snapshots: backupSnapshots
+      });
+    }
+
+    if (aiBatchUpdates.length > 0) {
+      const batchOk = await updateBusinessesBatch(aiBatchUpdates);
+      if (!batchOk) {
+        throw new Error('Error al guardar la distribución optimizada en Supabase.');
+      }
+    }
+
+    let distributedDrivers = 0;
+    const unconfiguredDrivers: string[] = [];
+
+    if (options.distributeSheets) {
+      const distributions: Array<any> = [];
+      const masterDriverAssignments: Array<{ name: string; driver: string; routeOrder: number }> = [];
+
+      for (const dr of suggestion.driverRoutes) {
+        dr.clients.forEach((c: any, idx: number) => {
+          masterDriverAssignments.push({
+            name: c.name,
+            driver: dr.driverName,
+            routeOrder: idx + 1
+          });
+        });
+
+        if (dr.clients.length === 0) continue;
+
+        const matchedDriverObj = systemDrivers.find(
+          d => d.name.trim().toUpperCase() === dr.driverName.trim().toUpperCase()
+        );
+        const sheetUrl =
+          selectedRoute === 'Matutina'
+            ? matchedDriverObj?.morningSheetUrl
+            : matchedDriverObj?.eveningSheetUrl;
+        const sheetId = extractSheetId(sheetUrl);
+
+        if (!sheetId) {
+          unconfiguredDrivers.push(dr.driverName);
+          continue;
+        }
+
+        distributions.push({
+          driverName: dr.driverName,
+          sheetId,
+          clients: dr.clients.map((c: any, idx: number) => {
+            const prof = parseClientProfile(c.email);
+            const aCode = (c.accessCode || prof.accessCode || '').trim();
+            const aQr = (c.accessQr || prof.accessQr || '').trim();
+            const bExcl = c.exclusions && c.exclusions !== 'Ninguna' ? c.exclusions : '';
+            const combExcl = aCode
+              ? bExcl
+                ? `${bExcl} | 🔑 Acceso: ${aCode}`
+                : `🔑 Acceso: ${aCode}`
+              : bExcl || 'Ninguna';
+
+            return {
+              orden: idx + 1,
+              name: c.name,
+              phone: c.phone || '',
+              address: c.location || '',
+              locationLink: c.locationLink || '',
+              coords: c.lat && c.lng ? `${c.lat}, ${c.lng}` : '',
+              planType: c.planType || 'HEALTHY',
+              tiempos: c.tiempos || 1,
+              exclusions: combExcl,
+              bags: c.bags || calculateBagsForClient(c.email, c.name, currentDayIndex) || 1,
+              accessCode: aCode,
+              accessQr: aQr
+            };
+          })
+        });
+      }
+
+      if (distributions.length > 0) {
+        const distOk = await distributeRoutesToGoogleSheets(selectedRoute, distributions, {
+          syncMasterDrivers: true,
+          masterDriverAssignments
+        });
+        if (!distOk) {
+          throw new Error('Asignaciones guardadas en BD, pero falló la distribución a Google Sheets.');
+        }
+        distributedDrivers = distributions.length;
+      }
+    }
+
+    // Save clean full-route telemetry snapshot using Mexico local operational date
+    try {
+      const activeForTelemetry = suggestion.driverRoutes.flatMap(dr =>
+        dr.clients.map((c: any, idx: number) => ({
+          id: c.id,
+          name: c.name,
+          lat: c.lat,
+          lng: c.lng,
+          driver: dr.driverName,
+          planType: c.planType,
+          tiempos: c.tiempos,
+          bags: c.bags || calculateBagsForClient(c.email, c.name, currentDayIndex) || 1,
+          routeOrder: idx + 1,
+          exclusions: c.exclusions,
+          siglas: c.siglas
+        }))
+      );
+
+      await saveRouteDistributionTelemetry({
+        route_date: getOperationalDateMexico(),
+        route_type: selectedRoute,
+        clients_data: activeForTelemetry
+      });
+    } catch (tErr) {
+      console.error('[ClientManager] Telemetry save error on route apply:', tErr);
+    }
+
+    await fetchClientsAndDrivers(true);
+    return { updatedCount, distributedDrivers, unconfiguredDrivers };
+  };
+
+  /**
+   * TRUE 1-CLICK AUTOMATED ROUTE DISTRIBUTION:
+   * Auto-detects active drivers -> calculates full OSRM real-street asymmetric VRP
+   * (streets, crossings, one-way directions, balanced times) -> saves to Supabase ->
+   * distributes all driver Google Sheets & syncs Master Sheet -> opens real-street map summary with Undo!
+   */
+  const handleOneClickAutoDistribute = async () => {
+    const activeClients = parsedClients.filter(
+      c => c.routeType === selectedRoute && c.isActive
+    );
+
+    if (activeClients.length === 0) {
+      showFeedbackToast(`⚠ No hay clientes activos en la ruta ${selectedRoute} para repartir.`);
+      return;
+    }
+
+    const recommendedDrivers = detectRecommendedDrivers({
+      clients: activeClients,
+      systemDrivers,
+      routeType: selectedRoute
+    });
+
+    if (recommendedDrivers.length === 0) {
+      // Open configurator if no drivers are configured yet
+      setAiModalInitialResult(null);
+      setAiModalAlreadyApplied(false);
+      setIsAiModalOpen(true);
+      showFeedbackToast('ℹ Selecciona los repartidores activos para iniciar la distribución automática.');
+      return;
+    }
+
+    setIsAutoDistributing(true);
+    try {
+      showFeedbackToast(
+        `⚡ [1/3] Calculando calles reales, cruces y sentidos para ${activeClients.length} clientes (${recommendedDrivers.length} choferes)...`
+      );
+
+      const driverColors: Record<string, string> = {};
+      systemDrivers.forEach(d => {
+        if (d.name && d.colorHex) {
+          driverColors[d.name.trim().toUpperCase()] = d.colorHex;
+        }
+      });
+
+      const result = await generateAISmartDistribution({
+        clients: activeClients,
+        activeDrivers: recommendedDrivers,
+        routeType: selectedRoute,
+        startLat: selectedOriginCoords.lat,
+        startLng: selectedOriginCoords.lng,
+        mode: 'balanced',
+        endAtStart: isClosedRoute,
+        driverColors,
+        onProgress: (stage) => {
+          showFeedbackToast(`⚡ ${stage}`);
+        }
+      });
+
+      showFeedbackToast('💾 [2/3] Guardando asignaciones y distribuyendo hojas de reparto...');
+      const { updatedCount, distributedDrivers, unconfiguredDrivers } =
+        await applySuggestionToSystem(result, { distributeSheets: true });
+
+      const savingsLabel =
+        result.comparison.hasBaseline && result.comparison.savedKm > 0
+          ? ` • Ahorro: -${result.comparison.savedKm} km`
+          : '';
+      const uncfgLabel =
+        unconfiguredDrivers.length > 0
+          ? ` (Sin hoja: ${unconfiguredDrivers.join(', ')})`
+          : '';
+
+      showFeedbackToast(
+        `✅ ¡Ruta ${selectedRoute} repartida en 1-Click! ${updatedCount} clientes en ${distributedDrivers} hojas • ${result.totalDistanceKm} km reales${savingsLabel}${uncfgLabel}`
+      );
+
+      // Open interactive real-street summary modal (already applied, with 1-click Undo & fine-tune)
+      setAiModalInitialResult(result);
+      setAiModalAlreadyApplied(true);
+      setIsAiModalOpen(true);
+    } catch (err: any) {
+      console.error('[ClientManager] Error in 1-Click Auto-Distribute:', err);
+      showFeedbackToast(`❌ ${err?.message || 'Error durante el reparto automático 1-Click.'}`);
+    } finally {
+      setIsAutoDistributing(false);
+    }
+  };
+
+  /**
+   * Reverts the last automated route distribution back to the previous DB state & Google Sheets.
+   */
+  const handleUndoLastAutoDistribute = async () => {
+    if (!lastDistributionBackup || lastDistributionBackup.snapshots.length === 0) {
+      showFeedbackToast('⚠ No hay un respaldo reciente para deshacer.');
+      return;
+    }
+
+    try {
+      showFeedbackToast('↩️ Revirtiendo asignaciones anteriores en Supabase...');
+      const ok = await updateBusinessesBatch(lastDistributionBackup.snapshots);
+      if (!ok) {
+        throw new Error('No se pudieron restaurar las asignaciones previas.');
+      }
+
+      // Also restore previous Google Sheets distributions so sheets stay aligned with DB
+      const groupedPrev: Record<string, Array<{ biz: Business; prof: ReturnType<typeof parseClientProfile> }>> = {};
+      const masterDriverAssignments: Array<{ name: string; driver: string; routeOrder: number }> = [];
+
+      for (const snap of lastDistributionBackup.snapshots) {
+        const prof = parseClientProfile(snap);
+        const drv = (prof.driver || 'SIN ASIGNAR').trim().toUpperCase();
+        if (drv && drv !== 'SIN ASIGNAR') {
+          if (!groupedPrev[drv]) groupedPrev[drv] = [];
+          groupedPrev[drv].push({ biz: snap, prof });
+          masterDriverAssignments.push({
+            name: snap.name,
+            driver: drv,
+            routeOrder: prof.routeOrder ?? 9999
+          });
+        }
+      }
+
+      const prevDistributions: Array<any> = [];
+      for (const [drvName, items] of Object.entries(groupedPrev)) {
+        items.sort((a, b) => (a.prof.routeOrder ?? 9999) - (b.prof.routeOrder ?? 9999));
+        const matchedDriverObj = systemDrivers.find(d => d.name.trim().toUpperCase() === drvName);
+        const sheetUrl =
+          lastDistributionBackup.routeType === 'Matutina'
+            ? matchedDriverObj?.morningSheetUrl
+            : matchedDriverObj?.eveningSheetUrl;
+        const sheetId = extractSheetId(sheetUrl);
+        if (!sheetId) continue;
+
+        prevDistributions.push({
+          driverName: drvName,
+          sheetId,
+          clients: items.map(({ biz, prof }, idx) => {
+            const aCode = (biz.accessCode || prof.accessCode || '').trim();
+            const aQr = (biz.accessQr || prof.accessQr || '').trim();
+            const bExcl = prof.exclusions && prof.exclusions !== 'Ninguna' ? prof.exclusions : '';
+            const combExcl = aCode
+              ? bExcl
+                ? `${bExcl} | 🔑 Acceso: ${aCode}`
+                : `🔑 Acceso: ${aCode}`
+              : bExcl || 'Ninguna';
+            return {
+              orden: idx + 1,
+              name: biz.name,
+              phone: biz.phone || '',
+              address: biz.location || '',
+              locationLink: biz.locationLink || '',
+              coords: biz.lat && biz.lng ? `${biz.lat}, ${biz.lng}` : '',
+              planType: prof.planType || 'HEALTHY',
+              tiempos: prof.tiempos || 1,
+              exclusions: combExcl,
+              bags: calculateBagsForClient(biz.email, biz.name, currentDayIndex) || 1,
+              accessCode: aCode,
+              accessQr: aQr
+            };
+          })
+        });
+      }
+
+      if (prevDistributions.length > 0) {
+        await distributeRoutesToGoogleSheets(lastDistributionBackup.routeType, prevDistributions, {
+          syncMasterDrivers: true,
+          masterDriverAssignments
+        });
+      }
+
+      await fetchClientsAndDrivers(true);
+      setLastDistributionBackup(null);
+      setAiModalAlreadyApplied(false);
+      showFeedbackToast('✅ Distribución anterior restaurada en base de datos y hojas de reparto.');
+    } catch (err: any) {
+      console.error('[ClientManager] Error undoing distribution:', err);
+      showFeedbackToast(`❌ ${err?.message || 'Error al deshacer la distribución.'}`);
     }
   };
 
@@ -2307,16 +2640,44 @@ const ClientManager: React.FC = () => {
                     </span>
                   </button>
 
-                  {/* 2. Sugerencia Inteligente IA */}
+                  {/* 2A. Auto-Repartir Ruta 1-Click (Motor VRP + OSRM Calles Reales) */}
                   <button
-                    onClick={() => setIsAiModalOpen(true)}
-                    aria-label="Sugerencia Inteligente IA"
-                    title="Sugerencia Inteligente IA (pre-asignación y ruta óptima)"
-                    className="group relative flex items-center justify-center w-9 h-9 border rounded-xl transition-all bg-gradient-to-r from-emerald-600 via-teal-600 to-indigo-600 border-indigo-400 text-white hover:from-emerald-500 hover:to-indigo-500 hover:border-indigo-300 hover:-translate-y-0.5 active:scale-95 shadow-md shadow-indigo-500/20 shrink-0 cursor-pointer"
+                    onClick={handleOneClickAutoDistribute}
+                    disabled={isAutoDistributing || isDistributing}
+                    aria-label="Auto-Repartir 1-Click"
+                    title="Repartir y optimizar TODA la ruta automáticamente en 1-Click usando calles reales, cruces y sentidos (OSRM + VRP)"
+                    className={`group relative flex items-center justify-center gap-1.5 h-9 px-3 border rounded-xl transition-all shrink-0 font-black text-[11px] tracking-wide ${
+                      isAutoDistributing
+                        ? 'bg-slate-200 border-slate-300 text-slate-500 cursor-wait'
+                        : 'bg-gradient-to-r from-emerald-600 via-teal-600 to-indigo-600 border-indigo-400 text-white hover:from-emerald-500 hover:to-indigo-500 hover:border-indigo-300 hover:-translate-y-0.5 active:scale-95 shadow-md shadow-emerald-600/25 cursor-pointer'
+                    }`}
+                  >
+                    <span className={`material-symbols-outlined text-[18px] ${isAutoDistributing ? 'animate-spin' : ''}`}>
+                      {isAutoDistributing ? 'sync' : 'bolt'}
+                    </span>
+                    <span className="hidden sm:inline whitespace-nowrap">
+                      {isAutoDistributing ? 'Repartiendo...' : 'Auto-Repartir 1-Click'}
+                    </span>
+                    <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white opacity-0 shadow-md transition-opacity group-hover:opacity-100 z-30">
+                      {isAutoDistributing ? 'Optimizando calles reales...' : 'Reparto Automático 1-Click (Calles Reales)'}
+                    </span>
+                  </button>
+
+                  {/* 2B. Configurar / Previsualizar Reparto IA */}
+                  <button
+                    onClick={() => {
+                      setAiModalInitialResult(null);
+                      setAiModalAlreadyApplied(false);
+                      setIsAiModalOpen(true);
+                    }}
+                    disabled={isAutoDistributing}
+                    aria-label="Configurar y Previsualizar Rutas IA"
+                    title="Configurar choferes, previsualizar calles reales y ajustar antes de repartir"
+                    className="group relative flex items-center justify-center w-9 h-9 border rounded-xl transition-all bg-gradient-to-r from-indigo-50 to-teal-50 border-indigo-200/90 text-indigo-700 hover:from-indigo-100 hover:to-teal-100 hover:border-indigo-300 hover:-translate-y-0.5 active:scale-95 shadow-sm shrink-0 cursor-pointer disabled:opacity-50"
                   >
                     <span className="material-symbols-outlined text-[19px]">psychology</span>
                     <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[10px] font-bold text-white opacity-0 shadow-md transition-opacity group-hover:opacity-100 z-30">
-                      Sugerencia Inteligente IA
+                      Configurar / Previsualizar IA
                     </span>
                   </button>
 
@@ -3840,82 +4201,51 @@ const ClientManager: React.FC = () => {
         </div>
       )}
 
-      {/* Modal de Sugerencia Inteligente de IA */}
+      {/* Modal de Motor Automático de Distribución Vial (VRP + OSRM) */}
       <AIRouteSuggestionModal
         isOpen={isAiModalOpen}
-        onClose={() => setIsAiModalOpen(false)}
-        onImplement={async (suggestion: AISuggestionResult) => {
+        onClose={() => {
           setIsAiModalOpen(false);
-          showFeedbackToast('🤖 Aplicando sugerencia inteligente de IA...');
-
+          setAiModalInitialResult(null);
+          setAiModalAlreadyApplied(false);
+        }}
+        onImplement={async (suggestion: AISuggestionResult, opts) => {
+          showFeedbackToast(
+            opts.distributeSheets
+              ? '🤖 Guardando asignaciones y distribuyendo hojas de reparto...'
+              : '🤖 Guardando asignaciones optimizadas en Supabase...'
+          );
           try {
-            const rawBusinesses = await getBusinesses();
-            let updatedCount = 0;
-            const aiBatchUpdates: Business[] = [];
+            const { updatedCount, distributedDrivers, unconfiguredDrivers } =
+              await applySuggestionToSystem(suggestion, opts);
 
-            for (const dr of suggestion.driverRoutes) {
-              for (let i = 0; i < dr.clients.length; i++) {
-                const client = dr.clients[i];
-                const matchDb = rawBusinesses.find((b: any) => b.id === client.id);
-                if (matchDb) {
-                  const updatedEmail = serializeClientProfile(matchDb.email, {
-                    driver: dr.driverName,
-                    routeOrder: i + 1,
-                    [selectedRoute]: {
-                      driver: dr.driverName,
-                      routeOrder: i + 1
-                    }
-                  });
-                  aiBatchUpdates.push(applyProfileToBusiness(matchDb, updatedEmail));
-                  updatedCount++;
-                }
-              }
-            }
+            const uncfgMsg =
+              unconfiguredDrivers.length > 0
+                ? ` (Sin hoja: ${unconfiguredDrivers.join(', ')})`
+                : '';
 
-            if (aiBatchUpdates.length > 0) {
-              const batchOk = await updateBusinessesBatch(aiBatchUpdates);
-              if (!batchOk) {
-                throw new Error('Error al guardar la distribución sugerida en Supabase.');
-              }
-            }
-
-            // Save telemetry snapshot of this AI implementation
-            try {
-              const activeForTelemetry = suggestion.driverRoutes.flatMap(dr => 
-                dr.clients.map((c, idx) => ({
-                  id: c.id,
-                  name: c.name,
-                  lat: c.lat,
-                  lng: c.lng,
-                  driver: dr.driverName,
-                  planType: c.planType,
-                  tiempos: c.tiempos,
-                  bags: c.plansCount,
-                  routeOrder: idx + 1,
-                  exclusions: c.exclusions,
-                  siglas: c.siglas
-                }))
-              );
-
-              await saveRouteDistributionTelemetry({
-                route_date: new Date().toLocaleDateString('sv-SE'),
-                route_type: selectedRoute,
-                clients_data: activeForTelemetry
-              });
-            } catch (tErr) {
-              console.error('[ClientManager] Telemetry save error on AI implement:', tErr);
-            }
-
-            await fetchClientsAndDrivers(true);
-            showFeedbackToast(`🤖 ✅ ¡Rutas Inteligentes implementadas con éxito! Actualizadas ${updatedCount} asignaciones.`);
-          } catch (err) {
-            console.error('[ClientManager] Error implementing AI suggestion:', err);
-            showFeedbackToast('❌ Error al implementar la sugerencia de IA en la base de datos.');
+            showFeedbackToast(
+              opts.distributeSheets
+                ? `✅ ¡Rutas aplicadas y distribuidas! ${updatedCount} clientes asignados en ${distributedDrivers} hojas${uncfgMsg}.`
+                : `✅ ¡Rutas guardadas en BD! Actualizadas ${updatedCount} asignaciones.`
+            );
+            setAiModalInitialResult(suggestion);
+            setAiModalAlreadyApplied(true);
+            setIsAiModalOpen(false);
+          } catch (err: any) {
+            console.error('[ClientManager] Error implementing optimized route:', err);
+            showFeedbackToast(`❌ ${err?.message || 'Error al implementar las rutas optimizadas.'}`);
           }
         }}
         clients={parsedClients.filter(c => c.routeType === selectedRoute && c.isActive)}
         routeType={selectedRoute}
         allAvailableDrivers={systemDrivers.map(d => d.name.trim().toUpperCase())}
+        systemDrivers={systemDrivers}
+        startLat={selectedOriginCoords.lat}
+        startLng={selectedOriginCoords.lng}
+        initialResult={aiModalInitialResult}
+        alreadyApplied={aiModalAlreadyApplied}
+        onUndoApplied={lastDistributionBackup ? handleUndoLastAutoDistribute : undefined}
       />
 
       {/* Modal de Confirmación de Eliminación Definitiva */}

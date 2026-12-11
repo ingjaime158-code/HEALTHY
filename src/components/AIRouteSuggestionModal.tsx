@@ -1,33 +1,75 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { 
-  Bot, 
-  Users, 
-  MapPin, 
-  CheckCircle2, 
-  XCircle, 
-  Edit3, 
-  RefreshCw, 
-  Sparkles, 
-  Navigation, 
-  Clock, 
-  Route, 
-  Sliders, 
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import {
+  Bot,
+  Users,
+  MapPin,
+  CheckCircle2,
+  XCircle,
+  Edit3,
+  RefreshCw,
+  Sparkles,
+  Navigation,
+  Clock,
+  Route,
+  Sliders,
   ChevronRight,
   BrainCircuit,
   Info,
-  Layers,
-  Map as MapIcon
+  AlertTriangle,
+  Zap,
+  RotateCcw,
+  Package,
+  TrendingDown,
+  ArrowRightLeft,
 } from 'lucide-react';
-import { generateAISmartDistribution, AISuggestionResult, DriverRouteSuggestion } from '../services/api/aiRouteService';
+import {
+  generateAISmartDistribution,
+  reassignClientAndReoptimize,
+  detectRecommendedDrivers,
+  AISuggestionResult,
+  DriverRouteSuggestion,
+  OptimizationMode,
+} from '../services/api/aiRouteService';
+import { checkOSRMStatus, OSRMHealthStatus } from '../services/osrmService';
+
+interface DriverMeta {
+  name: string;
+  morningSheetUrl?: string;
+  eveningSheetUrl?: string;
+  colorHex?: string;
+}
 
 interface AIRouteSuggestionModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onImplement: (suggestion: AISuggestionResult) => void;
+  onImplement: (
+    suggestion: AISuggestionResult,
+    options: { distributeSheets: boolean }
+  ) => Promise<void> | void;
   clients: any[];
   routeType: 'Matutina' | 'Vespertina';
   allAvailableDrivers: string[];
+  systemDrivers?: DriverMeta[];
+  startLat?: number;
+  startLng?: number;
+  /** Optional precomputed result (used to display the result of 1-Click Auto-Distribute immediately) */
+  initialResult?: AISuggestionResult | null;
+  /** True when initialResult was already applied & distributed via 1-Click */
+  alreadyApplied?: boolean;
+  /** Optional undo handler when opened after 1-Click Auto-Distribute */
+  onUndoApplied?: () => Promise<void> | void;
 }
+
+const DEFAULT_DRIVERS_FALLBACK = [
+  'BRAYAN',
+  'ALVARO',
+  'NIDIA',
+  'LUIS',
+  'MIRIAM',
+  'TONY',
+  'KARLA',
+  'ANGELES',
+];
 
 export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
   isOpen,
@@ -35,50 +77,97 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
   onImplement,
   clients,
   routeType,
-  allAvailableDrivers
+  allAvailableDrivers,
+  systemDrivers = [],
+  startLat = 25.781917,
+  startLng = -100.191302,
+  initialResult = null,
+  alreadyApplied = false,
+  onUndoApplied,
 }) => {
-  // Modal state
   const [step, setStep] = useState<1 | 2>(1);
   const [selectedDrivers, setSelectedDrivers] = useState<string[]>([]);
   const [driverCount, setDriverCount] = useState<number>(5);
   const [customDriverInput, setCustomDriverInput] = useState<string>('');
-  
-  // AI Calculation state
+  const [optimizationMode, setOptimizationMode] = useState<OptimizationMode>('balanced');
+  const [endAtStart, setEndAtStart] = useState<boolean>(false);
+  const [distributeSheetsOnApply, setDistributeSheetsOnApply] = useState<boolean>(true);
+
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [progressStage, setProgressStage] = useState<string>('');
+  const [progressPct, setProgressPct] = useState<number>(0);
+  const [isApplying, setIsApplying] = useState<boolean>(false);
+  const [isReassigning, setIsReassigning] = useState<boolean>(false);
+  const [isUndoing, setIsUndoing] = useState<boolean>(false);
   const [aiResult, setAiResult] = useState<AISuggestionResult | null>(null);
-  
-  // Feedback & Feedback UI state
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState<boolean>(false);
+
+  const [osrmHealth, setOsrmHealth] = useState<OSRMHealthStatus | null>(null);
   const [showFeedbackInput, setShowFeedbackInput] = useState<boolean>(false);
   const [userFeedbackText, setUserFeedbackText] = useState<string>('');
   const [activeDriverTab, setActiveDriverTab] = useState<string>('all');
   const [hoveredClientId, setHoveredClientId] = useState<string | null>(null);
 
-  // Default driver list
-  const defaultDriversList = [
-    'BRAYAN', 'ALVARO', 'NIDIA', 'TONY', 'LUIS', 'MIRIAM', 'KARLA', 'ANGELES'
-  ];
-
-  const driverPool = Array.from(new Set([...(allAvailableDrivers || []), ...defaultDriversList]));
-
-  // Initialize driver selection on open
-  useEffect(() => {
-    if (isOpen) {
-      setStep(1);
-      setShowFeedbackInput(false);
-      setUserFeedbackText('');
-      setAiResult(null);
-      const initialCount = Math.min(5, driverPool.length);
-      setSelectedDrivers(driverPool.slice(0, initialCount));
-      setDriverCount(initialCount);
+  const driverColorsMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const d of systemDrivers) {
+      if (d.name && d.colorHex) {
+        map[d.name.trim().toUpperCase()] = d.colorHex;
+      }
     }
-  }, [isOpen]);
+    return map;
+  }, [systemDrivers]);
+
+  const driverPool = useMemo(() => {
+    const normalizedAvailable = (allAvailableDrivers || [])
+      .map((d) => d.trim().toUpperCase())
+      .filter(Boolean);
+    return Array.from(new Set([...normalizedAvailable, ...DEFAULT_DRIVERS_FALLBACK]));
+  }, [allAvailableDrivers]);
+
+  // Initialize state whenever modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+
+    setShowFeedbackInput(false);
+    setUserFeedbackText('');
+    setActiveDriverTab('all');
+    setHasUnsavedEdits(false);
+    setDistributeSheetsOnApply(true);
+
+    // Check live OSRM health badge
+    checkOSRMStatus().then(setOsrmHealth).catch(() => {});
+
+    if (initialResult) {
+      setAiResult(initialResult);
+      const resDrivers = initialResult.driverRoutes.map((r) => r.driverName);
+      setSelectedDrivers(resDrivers);
+      setDriverCount(resDrivers.length);
+      setOptimizationMode(initialResult.mode || 'balanced');
+      setEndAtStart(Boolean(initialResult.endAtStart));
+      setStep(2);
+    } else {
+      setAiResult(null);
+      setStep(1);
+      const recommended = detectRecommendedDrivers({
+        clients,
+        systemDrivers,
+        routeType,
+      });
+      const initial =
+        recommended.length > 0
+          ? recommended
+          : driverPool.slice(0, Math.min(5, driverPool.length));
+      setSelectedDrivers(initial);
+      setDriverCount(initial.length);
+    }
+  }, [isOpen, initialResult, routeType]);
 
   if (!isOpen) return null;
 
-  // Toggle driver selection
   const handleToggleDriver = (driverName: string) => {
     if (selectedDrivers.includes(driverName)) {
-      const updated = selectedDrivers.filter(d => d !== driverName);
+      const updated = selectedDrivers.filter((d) => d !== driverName);
       setSelectedDrivers(updated);
       setDriverCount(updated.length);
     } else {
@@ -88,159 +177,253 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
     }
   };
 
-  // Adjust counter
   const handleCountChange = (newCount: number) => {
-    const validCount = Math.max(1, Math.min(10, newCount));
+    const validCount = Math.max(1, Math.min(12, newCount));
     setDriverCount(validCount);
     if (validCount <= driverPool.length) {
       setSelectedDrivers(driverPool.slice(0, validCount));
     }
   };
 
-  // Add custom driver manually
   const handleAddCustomDriver = () => {
     if (!customDriverInput.trim()) return;
     const nameUpper = customDriverInput.trim().toUpperCase();
     if (!selectedDrivers.includes(nameUpper)) {
-      setSelectedDrivers([...selectedDrivers, nameUpper]);
-      setDriverCount(prev => prev + 1);
+      const updated = [...selectedDrivers, nameUpper];
+      setSelectedDrivers(updated);
+      setDriverCount(updated.length);
     }
     setCustomDriverInput('');
   };
 
-  // Generate AI Suggestion
-  const handleGenerateAISuggestion = async (feedback?: string) => {
+  const handleGenerateAISuggestion = async (feedbackOverride?: string) => {
     if (selectedDrivers.length === 0) {
-      alert("Por favor selecciona al menos un repartidor activo.");
+      alert('Por favor selecciona al menos un repartidor activo.');
       return;
     }
 
     setIsLoading(true);
+    setProgressStage('Conectando con red vial real (OSRM)...');
+    setProgressPct(10);
     try {
       const result = await generateAISmartDistribution({
         clients,
         activeDrivers: selectedDrivers,
         routeType,
-        startLat: 25.7819168,
-        startLng: -100.191302,
-        customFeedback: feedback || userFeedbackText
+        startLat,
+        startLng,
+        customFeedback: feedbackOverride !== undefined ? feedbackOverride : userFeedbackText,
+        mode: optimizationMode,
+        endAtStart,
+        driverColors: driverColorsMap,
+        onProgress: (stage, pct) => {
+          setProgressStage(stage);
+          setProgressPct(pct);
+        },
       });
       setAiResult(result);
+      setHasUnsavedEdits(true);
+      setActiveDriverTab('all');
       setStep(2);
     } catch (err) {
-      console.error('[AIRouteSuggestionModal] Error calculating AI route:', err);
-      alert("Ocurrió un error al calcular la sugerencia de IA.");
+      console.error('[AIRouteSuggestionModal] Error calculating optimized route:', err);
+      alert('Ocurrió un error al calcular la distribución optimizada.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  // Re-calculate with user feedback
-  const handleRecalculateWithFeedback = () => {
-    if (!userFeedbackText.trim()) return;
-    handleGenerateAISuggestion(userFeedbackText);
+  const handleMoveClientToDriver = async (
+    clientId: string,
+    fromDriver: string,
+    toDriver: string
+  ) => {
+    if (!aiResult || !toDriver || fromDriver === toDriver) return;
+    setIsReassigning(true);
+    try {
+      const updated = await reassignClientAndReoptimize(aiResult, clientId, fromDriver, toDriver);
+      setAiResult(updated);
+      setHasUnsavedEdits(true);
+    } catch (err) {
+      console.error('[AIRouteSuggestionModal] Error reassigning stop:', err);
+    } finally {
+      setIsReassigning(false);
+    }
   };
 
+  const handleApplyClick = async () => {
+    if (!aiResult) return;
+    setIsApplying(true);
+    try {
+      await onImplement(aiResult, { distributeSheets: distributeSheetsOnApply });
+      setHasUnsavedEdits(false);
+    } finally {
+      setIsApplying(false);
+    }
+  };
+
+  const handleUndoClick = async () => {
+    if (!onUndoApplied) return;
+    setIsUndoing(true);
+    try {
+      await onUndoApplied();
+      onClose();
+    } finally {
+      setIsUndoing(false);
+    }
+  };
+
+  const isRealRoad =
+    aiResult?.osrmSource === 'osrm-local' ||
+    aiResult?.osrmSource === 'osrm-custom' ||
+    aiResult?.osrmSource === 'osrm-remote';
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto animate-fade-in">
-      <div className="relative w-full max-w-5xl bg-slate-900 border border-slate-700/60 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
-        
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto animate-fade-in">
+      <div className="relative w-full max-w-6xl bg-slate-900 border border-slate-700/60 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh]">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 bg-gradient-to-r from-indigo-900/70 via-slate-900 to-slate-900 border-b border-slate-700/80 shrink-0">
+        <div className="flex items-center justify-between px-5 sm:px-6 py-4 bg-gradient-to-r from-indigo-950 via-slate-900 to-slate-900 border-b border-slate-700/80 shrink-0">
           <div className="flex items-center space-x-3">
             <div className="p-2.5 rounded-xl bg-indigo-500/20 text-indigo-400 border border-indigo-500/30">
-              <Bot className="w-6 h-6 animate-pulse" />
+              <Bot className="w-6 h-6" />
             </div>
             <div>
-              <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                Asistente Inteligente de Rutas IA
-                <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-medium">
+              <h2 className="text-lg sm:text-xl font-bold text-white flex flex-wrap items-center gap-2">
+                Motor Automático de Distribución Vial (VRP + OSRM)
+                <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold">
                   {routeType}
                 </span>
+                {alreadyApplied && !hasUnsavedEdits && (
+                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Aplicada y Distribuida
+                  </span>
+                )}
               </h2>
               <p className="text-xs text-slate-400">
-                Mapa Real Interactivo de Calles + OSRM + Telemetría Histórica
+                Caminos reales, cruces, retornos, sentidos de calle y balance equitativo de tiempos
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
+            className="p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <XCircle className="w-6 h-6" />
           </button>
         </div>
 
-        {/* Modal Body */}
-        <div className="p-5 sm:p-6 overflow-y-auto flex-1 space-y-6">
-
-          {/* STEP 1: Driver Selection */}
+        {/* Body */}
+        <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-5">
+          {/* STEP 1: Configuration */}
           {step === 1 && (
-            <div className="space-y-6 animate-fade-in">
+            <div className="space-y-5 animate-fade-in">
+              {/* Live OSRM Engine Banner */}
+              {osrmHealth && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
+                    osrmHealth.available
+                      ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-300'
+                      : 'bg-amber-950/40 border-amber-700/50 text-amber-300'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ${
+                        osrmHealth.available ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                      }`}
+                    />
+                    {osrmHealth.label}
+                  </span>
+                  {osrmHealth.available && (
+                    <span className="text-[10px] bg-emerald-900/60 px-2 py-0.5 rounded font-mono text-emerald-200">
+                      {osrmHealth.endpointUrl} • {osrmHealth.latencyMs}ms
+                    </span>
+                  )}
+                </div>
+              )}
+
               <div className="p-4 rounded-xl bg-indigo-950/40 border border-indigo-800/40 text-indigo-200 flex items-start space-x-3">
                 <BrainCircuit className="w-6 h-6 text-indigo-400 shrink-0 mt-0.5" />
                 <div className="text-sm">
-                  <p className="font-semibold text-white">Configura la jornada del turno {routeType}</p>
-                  <p className="text-slate-300 mt-1">
-                    Indica cuántos y cuáles repartidores trabajarán hoy. La IA re-balanceará equitativamente los 
-                    <strong> {clients.length} clientes</strong> activos en el mapa real de calles.
+                  <p className="font-semibold text-white">
+                    Configura la jornada {routeType} ({clients.length} clientes activos)
+                  </p>
+                  <p className="text-slate-300 mt-1 text-xs sm:text-sm">
+                    El motor calcula la matriz completa de calles reales, cruces y sentidos para los{' '}
+                    <strong>{clients.length} clientes</strong>, optimiza los corredores sin cruces ni
+                    vueltas innecesarias y asigna automáticamente cada zona a su chofer más afín.
                   </p>
                 </div>
               </div>
 
               {/* Driver Count Control */}
-              <div className="bg-slate-800/50 p-5 rounded-xl border border-slate-700/60 flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="bg-slate-800/50 p-4 sm:p-5 rounded-xl border border-slate-700/60 flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
                   <label className="text-sm font-semibold text-slate-200 block">
-                    ¿Cuántos repartidores laboran hoy?
+                    ¿Cuántos repartidores trabajan en este turno?
                   </label>
                   <span className="text-xs text-slate-400">
-                    Sugerencia promedio: {Math.ceil(clients.length / Math.max(1, driverCount))} clientes por chofer
+                    Promedio estimado: ~{Math.round(clients.length / Math.max(1, selectedDrivers.length || 1))}{' '}
+                    clientes por chofer (balanceados por tiempo real de manejo)
                   </span>
                 </div>
                 <div className="flex items-center space-x-3">
                   <button
                     onClick={() => handleCountChange(driverCount - 1)}
-                    className="w-10 h-10 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold text-lg flex items-center justify-center transition-colors"
+                    className="w-10 h-10 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold text-lg flex items-center justify-center transition-colors cursor-pointer"
                   >
                     -
                   </button>
                   <span className="w-12 text-center text-2xl font-bold text-indigo-400">
-                    {driverCount}
+                    {selectedDrivers.length}
                   </span>
                   <button
                     onClick={() => handleCountChange(driverCount + 1)}
-                    className="w-10 h-10 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold text-lg flex items-center justify-center transition-colors"
+                    className="w-10 h-10 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold text-lg flex items-center justify-center transition-colors cursor-pointer"
                   >
                     +
                   </button>
                 </div>
               </div>
 
-              {/* Select Active Drivers Chips */}
-              <div className="space-y-3">
+              {/* Driver Selection Chips */}
+              <div className="space-y-2.5">
                 <label className="text-sm font-semibold text-slate-200 flex items-center gap-2">
                   <Users className="w-4 h-4 text-indigo-400" />
-                  Selecciona los repartidores activos:
+                  Repartidores activos (pre-detectados automáticamente):
                 </label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                  {driverPool.map(driver => {
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                  {driverPool.map((driver) => {
                     const isSelected = selectedDrivers.includes(driver);
+                    const meta = systemDrivers.find(
+                      (d) => d.name.trim().toUpperCase() === driver
+                    );
+                    const hasSheet =
+                      routeType === 'Matutina'
+                        ? Boolean(meta?.morningSheetUrl)
+                        : Boolean(meta?.eveningSheetUrl);
                     return (
                       <button
                         key={driver}
                         onClick={() => handleToggleDriver(driver)}
-                        className={`p-3 rounded-xl border font-medium text-sm flex items-center justify-between transition-all ${
+                        className={`p-3 rounded-xl border font-medium text-sm flex items-center justify-between transition-all cursor-pointer ${
                           isSelected
                             ? 'bg-indigo-600/30 border-indigo-500 text-white shadow-lg shadow-indigo-500/10'
                             : 'bg-slate-800/40 border-slate-700/60 text-slate-400 hover:border-slate-600 hover:text-slate-200'
                         }`}
                       >
-                        <span>{driver}</span>
+                        <div className="flex flex-col text-left">
+                          <span className="font-bold">{driver}</span>
+                          {hasSheet && (
+                            <span className="text-[10px] text-emerald-400/90 font-normal">
+                              Hoja lista
+                            </span>
+                          )}
+                        </div>
                         {isSelected ? (
-                          <CheckCircle2 className="w-4 h-4 text-indigo-400" />
+                          <CheckCircle2 className="w-4 h-4 text-indigo-400 shrink-0" />
                         ) : (
-                          <div className="w-4 h-4 rounded-full border border-slate-600" />
+                          <div className="w-4 h-4 rounded-full border border-slate-600 shrink-0" />
                         )}
                       </button>
                     );
@@ -248,7 +431,7 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                 </div>
               </div>
 
-              {/* Add Custom Driver Input */}
+              {/* Add Custom Driver */}
               <div className="flex gap-2">
                 <input
                   type="text"
@@ -260,152 +443,283 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                 />
                 <button
                   onClick={handleAddCustomDriver}
-                  className="px-4 py-2.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-sm font-medium transition-colors"
+                  className="px-4 py-2.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-sm font-medium transition-colors cursor-pointer"
                 >
                   Agregar
                 </button>
               </div>
 
-              {/* Generate Action Button */}
-              <div className="pt-4 flex justify-end">
-                <button
-                  onClick={() => handleGenerateAISuggestion()}
-                  disabled={isLoading || selectedDrivers.length === 0}
-                  className="w-full md:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-indigo-500 to-indigo-600 hover:from-indigo-600 hover:to-indigo-700 text-white font-bold text-base shadow-xl shadow-indigo-500/25 flex items-center justify-center gap-3 transition-all disabled:opacity-50"
-                >
-                  {isLoading ? (
-                    <>
-                      <RefreshCw className="w-5 h-5 animate-spin" />
-                      Calculando mapa real y balanceando carga...
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-5 h-5" />
-                      Generar Mapa Real Sugerido
-                      <ChevronRight className="w-5 h-5" />
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* STEP 2: AI Real Geographic Map & Balance Breakdown */}
-          {step === 2 && aiResult && (
-            <div className="space-y-6 animate-fade-in">
-
-              {/* Overview Metric Bar */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div className="p-3.5 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-3">
-                  <div className="p-2 rounded-lg bg-indigo-500/20 text-indigo-400">
-                    <Users className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-400">Clientes Totales</div>
-                    <div className="text-lg font-bold text-white">{aiResult.totalClients}</div>
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-3">
-                  <div className="p-2 rounded-lg bg-emerald-500/20 text-emerald-400">
-                    <Route className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-400">Choferes Activos</div>
-                    <div className="text-lg font-bold text-white">{aiResult.driverRoutes.length}</div>
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-3">
-                  <div className="p-2 rounded-lg bg-amber-500/20 text-amber-400">
-                    <BrainCircuit className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-400">Confianza Histórica</div>
-                    <div className="text-lg font-bold text-amber-300">{aiResult.overallConfidence}%</div>
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-3">
-                  <div className="p-2 rounded-lg bg-cyan-500/20 text-cyan-400">
-                    <Sliders className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-400">Balance Carga</div>
-                    <div className="text-lg font-bold text-emerald-400">Equilibrado</div>
-                  </div>
-                </div>
-              </div>
-
-              {/* OSRM Docker Indicator Badge */}
-              {aiResult.osrmSource === 'osrm-local' && (
-                <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-700/50 text-emerald-300 text-xs font-semibold flex items-center justify-between shadow-sm">
-                  <span className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping" />
-                    🗺️ OSRM Docker Local Activo — Ruteo en tiempo real con calles, giros y sentidos de circulación oficiales
-                  </span>
-                  <span className="text-[10px] bg-emerald-900/60 px-2 py-0.5 rounded text-emerald-200 uppercase font-mono">
-                    http://localhost:5000
-                  </span>
-                </div>
-              )}
-
-              {/* REAL MAP COMPONENT (LEAFLET / OPENSTREETMAP REAL MAP VISUALIZER) */}
-              <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <span className="text-xs sm:text-sm font-semibold text-slate-200 flex items-center gap-2">
-                    <MapPin className="w-4 h-4 text-indigo-400" />
-                    Mapa Real de Rutas Sugeridas - Zona Metropolitana de Monterrey
-                  </span>
-                  
-                  <div className="flex flex-wrap items-center gap-2">
-                    {aiResult.driverRoutes.map(dr => (
-                      <span 
-                        key={dr.driverName} 
-                        className="text-[11px] px-2.5 py-0.5 rounded font-bold text-white flex items-center gap-1"
-                        style={{ backgroundColor: `${dr.color}33`, borderColor: dr.color, borderWidth: '1px' }}
+              {/* Optimization Strategy & Return Type */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-slate-800/40 p-4 rounded-xl border border-slate-700/60 space-y-2">
+                  <label className="text-xs font-bold uppercase tracking-wider text-slate-300 block">
+                    Estrategia de Optimización
+                  </label>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {[
+                      {
+                        id: 'balanced' as OptimizationMode,
+                        title: 'Óptimo Vial + Territorio Habitual (Recomendado)',
+                        desc: 'Minimiza km/tiempo con calles reales y asigna cada zona a su chofer habitual.',
+                      },
+                      {
+                        id: 'pure_road' as OptimizationMode,
+                        title: 'Máxima Eficiencia Vial 100%',
+                        desc: 'Partición pura por calles, cruces y sentidos sin sesgo histórico.',
+                      },
+                      {
+                        id: 'history_priority' as OptimizationMode,
+                        title: 'Priorizar Repartidor Habitual',
+                        desc: 'Conserva clientes con su chofer previo salvo desvíos grandes.',
+                      },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setOptimizationMode(opt.id)}
+                        className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                          optimizationMode === opt.id
+                            ? 'bg-indigo-600/25 border-indigo-500 text-white'
+                            : 'bg-slate-900/50 border-slate-700/60 text-slate-400 hover:text-slate-200'
+                        }`}
                       >
-                        <span className="w-2 h-2 rounded-full" style={{ backgroundColor: dr.color }} />
-                        {dr.driverName} ({dr.clients.length})
-                      </span>
+                        <div className="text-xs font-bold">{opt.title}</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">{opt.desc}</div>
+                      </button>
                     ))}
                   </div>
                 </div>
 
-                {/* Real Interactive Leaflet Map Visualizer */}
-                <RealLeafletMapVisualizer 
-                  driverRoutes={aiResult.driverRoutes}
-                  hoveredClientId={hoveredClientId}
-                  setHoveredClientId={setHoveredClientId}
-                />
+                <div className="bg-slate-800/40 p-4 rounded-xl border border-slate-700/60 flex flex-col justify-between space-y-3">
+                  <div className="space-y-2">
+                    <label className="text-xs font-bold uppercase tracking-wider text-slate-300 block">
+                      Cierre de Ruta
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEndAtStart(false)}
+                        className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                          !endAtStart
+                            ? 'bg-emerald-600/20 border-emerald-500 text-white'
+                            : 'bg-slate-900/50 border-slate-700/60 text-slate-400'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">Ruta Abierta</div>
+                        <div className="text-[10px] text-slate-400">Termina en última entrega</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEndAtStart(true)}
+                        className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                          endAtStart
+                            ? 'bg-emerald-600/20 border-emerald-500 text-white'
+                            : 'bg-slate-900/50 border-slate-700/60 text-slate-400'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">Regreso a Base</div>
+                        <div className="text-[10px] text-slate-400">Optimiza vuelta a cocina</div>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Progress Indicator while loading */}
+                  {isLoading && (
+                    <div className="space-y-1.5 pt-2">
+                      <div className="flex justify-between text-[11px] text-indigo-300 font-semibold">
+                        <span>{progressStage}</span>
+                        <span>{progressPct}%</span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all duration-300"
+                          style={{ width: `${progressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    onClick={() => handleGenerateAISuggestion()}
+                    disabled={isLoading || selectedDrivers.length === 0}
+                    className="w-full px-6 py-3.5 rounded-xl bg-gradient-to-r from-indigo-500 via-purple-600 to-emerald-500 hover:from-indigo-600 hover:to-emerald-600 text-white font-bold text-sm sm:text-base shadow-xl shadow-indigo-500/25 flex items-center justify-center gap-2.5 transition-all disabled:opacity-50 cursor-pointer"
+                  >
+                    {isLoading ? (
+                      <>
+                        <RefreshCw className="w-5 h-5 animate-spin" />
+                        Optimizando calles reales...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-5 h-5" />
+                        Calcular Rutas Óptimas con Calles Reales
+                        <ChevronRight className="w-5 h-5" />
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: Real-Street Interactive Map & Breakdown */}
+          {step === 2 && aiResult && (
+            <div className="space-y-5 animate-fade-in">
+              {/* Road Source & Before/After Savings Banner */}
+              <div className="flex flex-col lg:flex-row gap-3">
+                <div
+                  className={`flex-1 p-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 ${
+                    isRealRoad
+                      ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-300'
+                      : 'bg-amber-950/40 border-amber-700/50 text-amber-300'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    {isRealRoad ? (
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
+                    {aiResult.osrmSource === 'osrm-local' || aiResult.osrmSource === 'osrm-custom'
+                      ? `OSRM Calles Reales Activo (${aiResult.realRoadCoveragePct}% cobertura) — Sentidos, cruces y giros oficiales`
+                      : aiResult.osrmSource === 'osrm-remote'
+                        ? `OSRM En Línea (${aiResult.realRoadCoveragePct}% cobertura) — Calles y sentidos reales`
+                        : 'Modo aproximado (OSRM offline): distancias estimadas por coordenadas'}
+                  </span>
+                  <span className="text-[10px] bg-black/30 px-2 py-0.5 rounded font-mono shrink-0">
+                    {(aiResult.solveTimeMs / 1000).toFixed(2)}s
+                  </span>
+                </div>
+
+                {aiResult.comparison.hasBaseline && (
+                  <div className="p-3 rounded-xl bg-indigo-950/50 border border-indigo-600/40 text-indigo-200 text-xs flex items-center gap-3 shrink-0">
+                    <TrendingDown className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <div>
+                      <span className="font-bold text-white">Vs. asignación previa: </span>
+                      <span className={aiResult.comparison.savedKm >= 0 ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
+                        {aiResult.comparison.savedKm >= 0
+                          ? `-${aiResult.comparison.savedKm} km (${aiResult.comparison.savedKmPct}%)`
+                          : `+${Math.abs(aiResult.comparison.savedKm)} km`}
+                      </span>
+                      {' • '}
+                      <span className={aiResult.comparison.savedDriveMin >= 0 ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
+                        {aiResult.comparison.savedDriveMin >= 0
+                          ? `-${aiResult.comparison.savedDriveMin} min manejo`
+                          : `+${Math.abs(aiResult.comparison.savedDriveMin)} min`}
+                      </span>
+                      {' • '}
+                      <span className="text-cyan-300 font-semibold">
+                        Brecha: {aiResult.comparison.currentTimeSpreadMin}m → {aiResult.comparison.optimizedTimeSpreadMin}m
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* DRIVER CARDS & BREAKDOWN */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-slate-200">
-                    Rutas y Carga Equilibrada por Chofer
-                  </h3>
-                  <div className="flex gap-1.5">
+              {/* Overview KPI Cards */}
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+                <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-indigo-500/20 text-indigo-400">
+                    <Users className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Clientes / Choferes</div>
+                    <div className="text-base font-bold text-white">
+                      {aiResult.totalClients}{' '}
+                      <span className="text-xs text-slate-400 font-normal">
+                        en {aiResult.driverRoutes.length}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-emerald-500/20 text-emerald-400">
+                    <Navigation className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Distancia Vial Total</div>
+                    <div className="text-base font-bold text-white">{aiResult.totalDistanceKm} km</div>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-sky-500/20 text-sky-400">
+                    <Clock className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Manejo Total</div>
+                    <div className="text-base font-bold text-white">
+                      {Math.floor(aiResult.totalDriveMin / 60)}h {aiResult.totalDriveMin % 60}m
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-cyan-500/20 text-cyan-400">
+                    <Sliders className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Equidad de Tiempos</div>
+                    <div className="text-base font-bold text-emerald-400">
+                      {aiResult.balanceScore}%{' '}
+                      <span className="text-[11px] text-slate-400 font-normal">
+                        (Δ{aiResult.timeSpreadMin}m)
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-amber-500/20 text-amber-400">
+                    <BrainCircuit className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Afinidad Histórica</div>
+                    <div className="text-base font-bold text-amber-300">
+                      {aiResult.analyzedDaysCount > 0 ? `${aiResult.overallConfidence}%` : 'Nuevo'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* REAL STREET LEAFLET MAP */}
+              <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800 space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="text-xs sm:text-sm font-semibold text-slate-200 flex items-center gap-2">
+                    <MapPin className="w-4 h-4 text-indigo-400" />
+                    Trazado Exacto sobre Calles Reales (clic en un chofer para aislar su ruta)
+                  </span>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       onClick={() => setActiveDriverTab('all')}
-                      className={`text-xs px-3 py-1 rounded-lg border font-semibold transition-colors ${
+                      className={`text-[11px] px-2.5 py-0.5 rounded font-bold transition-all cursor-pointer ${
                         activeDriverTab === 'all'
-                          ? 'bg-indigo-600 border-indigo-500 text-white'
-                          : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-800 text-slate-400 hover:text-white'
                       }`}
                     >
-                      Todos ({aiResult.driverRoutes.length})
+                      Todos
                     </button>
-                    {aiResult.driverRoutes.map(dr => (
+                    {aiResult.driverRoutes.map((dr) => (
                       <button
                         key={dr.driverName}
-                        onClick={() => setActiveDriverTab(dr.driverName)}
-                        className={`text-xs px-2.5 py-1 rounded-lg border font-semibold transition-colors flex items-center gap-1 ${
-                          activeDriverTab === dr.driverName
-                            ? 'bg-slate-700 border-slate-500 text-white'
-                            : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+                        onClick={() =>
+                          setActiveDriverTab(
+                            activeDriverTab === dr.driverName ? 'all' : dr.driverName
+                          )
+                        }
+                        className={`text-[11px] px-2.5 py-0.5 rounded font-bold text-white flex items-center gap-1 transition-all cursor-pointer ${
+                          activeDriverTab !== 'all' && activeDriverTab !== dr.driverName
+                            ? 'opacity-35 hover:opacity-80'
+                            : 'opacity-100 shadow-sm'
                         }`}
+                        style={{
+                          backgroundColor: `${dr.color}33`,
+                          borderColor: dr.color,
+                          borderWidth: '1px',
+                        }}
                       >
                         <span className="w-2 h-2 rounded-full" style={{ backgroundColor: dr.color }} />
                         {dr.driverName} ({dr.clients.length})
@@ -414,61 +728,147 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <RealStreetMapVisualizer
+                  driverRoutes={aiResult.driverRoutes}
+                  baseCoords={aiResult.baseCoords}
+                  focusedDriver={activeDriverTab}
+                  hoveredClientId={hoveredClientId}
+                  setHoveredClientId={setHoveredClientId}
+                  isRealRoad={isRealRoad}
+                />
+              </div>
+
+              {/* Insights strip */}
+              {aiResult.insights.length > 0 && (
+                <div className="p-3 rounded-xl bg-slate-800/40 border border-slate-700/50 space-y-1">
+                  {aiResult.insights.map((ins, i) => (
+                    <div key={i} className="text-[11px] text-slate-300 flex items-start gap-2">
+                      <Info className="w-3.5 h-3.5 text-indigo-400 shrink-0 mt-0.5" />
+                      <span>{ins}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Driver Breakdown Cards with Direct Reassignment */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-slate-200 flex items-center gap-2">
+                    <Route className="w-4 h-4 text-indigo-400" />
+                    Rutas Optimizadas por Repartidor
+                    {isReassigning && (
+                      <span className="text-[11px] text-indigo-300 flex items-center gap-1 font-normal">
+                        <RefreshCw className="w-3 h-3 animate-spin" /> Re-optimizando calles...
+                      </span>
+                    )}
+                  </h3>
+                  <span className="text-[11px] text-slate-400">
+                    Puedes mover cualquier cliente a otro chofer y las calles se re-optimizan al instante
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   {aiResult.driverRoutes
-                    .filter(dr => activeDriverTab === 'all' || activeDriverTab === dr.driverName)
-                    .map(dr => (
-                      <div 
+                    .filter((dr) => activeDriverTab === 'all' || activeDriverTab === dr.driverName)
+                    .map((dr) => (
+                      <div
                         key={dr.driverName}
                         className="p-4 rounded-xl bg-slate-800/50 border border-slate-700/60 space-y-3 shadow-md"
                       >
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            <span className="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: dr.color }} />
+                            <span
+                              className="w-3.5 h-3.5 rounded-full shrink-0"
+                              style={{ backgroundColor: dr.color }}
+                            />
                             <span className="font-bold text-white text-base">{dr.driverName}</span>
-                            <span className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-950/60 border border-indigo-700/50 text-indigo-300 font-bold">
-                              {dr.clients.length} clientes
+                            <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-950/70 border border-indigo-700/50 text-indigo-300 font-bold">
+                              {dr.clients.length} paradas
+                            </span>
+                            <span className="text-[11px] px-2 py-0.5 rounded-full bg-pink-950/60 border border-pink-700/40 text-pink-300 font-semibold flex items-center gap-1">
+                              <Package className="w-3 h-3" /> {dr.totalBags} bolsas
                             </span>
                           </div>
-                          <span className="text-xs font-semibold text-emerald-400 bg-emerald-950/40 px-2 py-0.5 rounded border border-emerald-800/40">
-                            {dr.confidenceScore}% Coincidencia
+                          {aiResult.analyzedDaysCount > 0 && (
+                            <span className="text-[11px] font-semibold text-emerald-400 bg-emerald-950/40 px-2 py-0.5 rounded border border-emerald-800/40">
+                              {dr.confidenceScore}% zona habitual
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 text-xs text-slate-300 bg-slate-900/80 p-2.5 rounded-lg border border-slate-800">
+                          <span className="flex items-center gap-1">
+                            <Navigation className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                            <strong>{dr.totalDistanceKm} km</strong>
+                          </span>
+                          <span className="flex items-center gap-1" title={`Manejo: ${dr.driveTimeMin}m + Entregas: ${dr.serviceTimeMin}m`}>
+                            <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <strong>
+                              {Math.floor(dr.estimatedTimeMin / 60)}h {dr.estimatedTimeMin % 60}m
+                            </strong>
+                          </span>
+                          <span className="text-[11px] text-slate-400 text-right">
+                            Manejo: {dr.driveTimeMin}m
                           </span>
                         </div>
 
-                        <div className="flex items-center justify-between text-xs text-slate-300 bg-slate-900/80 p-2.5 rounded-lg border border-slate-800">
-                          <span className="flex items-center gap-1">
-                            <Navigation className="w-3.5 h-3.5 text-indigo-400" />
-                            <strong>{dr.totalDistanceKm} km</strong> est.
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <Clock className="w-3.5 h-3.5 text-amber-400" />
-                            <strong>{Math.floor(dr.estimatedTimeMin / 60)}h {dr.estimatedTimeMin % 60}m</strong> est.
-                          </span>
-                          <span className="flex items-center gap-1 text-slate-400">
-                            <Info className="w-3.5 h-3.5 text-cyan-400" />
-                            {dr.historicalMatches} fijos
-                          </span>
-                        </div>
-
-                        {/* List preview of stops */}
-                        <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                        {/* Ordered stops list with inline move-to-driver */}
+                        <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
                           {dr.clients.map((c, idx) => (
-                            <div 
+                            <div
                               key={c.id}
                               onMouseEnter={() => setHoveredClientId(c.id)}
                               onMouseLeave={() => setHoveredClientId(null)}
-                              className={`text-xs py-1.5 px-2.5 rounded transition-all flex items-center justify-between border ${
-                                hoveredClientId === c.id 
-                                  ? 'bg-indigo-900/40 border-indigo-500 text-white' 
+                              className={`text-xs py-1.5 px-2.5 rounded transition-all flex items-center justify-between gap-2 border ${
+                                hoveredClientId === c.id
+                                  ? 'bg-indigo-900/40 border-indigo-500 text-white'
                                   : 'bg-slate-900/50 border-slate-800/80 text-slate-300'
                               }`}
                             >
-                              <span className="truncate max-w-[220px]">
-                                <strong className="mr-1" style={{ color: dr.color }}>{idx + 1}.</strong> {c.name}
-                              </span>
-                              <span className="text-[10px] text-slate-400 truncate max-w-[90px]">
-                                {c.tiempos ? `${c.tiempos} tiempos` : (c.planType || 'General')}
-                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium">
+                                  <strong className="mr-1" style={{ color: dr.color }}>
+                                    {idx + 1}.
+                                  </strong>
+                                  {c.name}
+                                  {c.hasValidCoords === false && (
+                                    <span className="ml-1.5 text-[10px] text-amber-400 font-bold">
+                                      (Sin GPS)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-400 flex items-center gap-2 truncate">
+                                  {c.distFromPrevKm > 0 && <span>+{c.distFromPrevKm} km</span>}
+                                  {c.etaFromPrevMin > 0 && <span>~{c.etaFromPrevMin} min</span>}
+                                  {c.legStreetSummary && (
+                                    <span className="truncate text-slate-500">
+                                      vía {c.legStreetSummary}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Inline quick move to another driver */}
+                              {aiResult.driverRoutes.length > 1 && (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <ArrowRightLeft className="w-3 h-3 text-slate-500" />
+                                  <select
+                                    value={dr.driverName}
+                                    disabled={isReassigning || isApplying}
+                                    onChange={(e) =>
+                                      handleMoveClientToDriver(c.id, dr.driverName, e.target.value)
+                                    }
+                                    title="Mover este cliente a otro repartidor y re-optimizar"
+                                    className="bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10px] font-bold text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                                  >
+                                    {aiResult.driverRoutes.map((opt) => (
+                                      <option key={opt.driverName} value={opt.driverName}>
+                                        {opt.driverName}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -477,16 +877,16 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                 </div>
               </div>
 
-              {/* Feedback Input Box (Toggled by "Sugerir cambios") */}
+              {/* Natural-Language Feedback Box */}
               {showFeedbackInput && (
                 <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-800/40 space-y-3 animate-fade-in">
                   <label className="text-sm font-semibold text-amber-300 flex items-center gap-2">
                     <Edit3 className="w-4 h-4" />
-                    ¿Qué cambios deseas sugerirle a la IA?
+                    Reglas adicionales (puedes poner varias separadas por punto y coma):
                   </label>
                   <textarea
                     rows={2}
-                    placeholder="Ej. Mueve al cliente Farmacia San Pablo de Brayan a Tony..."
+                    placeholder="Ej. Mueve a Juan Perez con Brayan; Alvaro max 10"
                     value={userFeedbackText}
                     onChange={(e) => setUserFeedbackText(e.target.value)}
                     className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm focus:outline-none focus:border-amber-500"
@@ -494,96 +894,145 @@ export const AIRouteSuggestionModal: React.FC<AIRouteSuggestionModalProps> = ({
                   <div className="flex justify-end gap-2">
                     <button
                       onClick={() => setShowFeedbackInput(false)}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-400 text-xs font-medium hover:text-white"
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-400 text-xs font-medium hover:text-white cursor-pointer"
                     >
                       Cancelar
                     </button>
                     <button
-                      onClick={handleRecalculateWithFeedback}
+                      onClick={() => handleGenerateAISuggestion(userFeedbackText)}
                       disabled={isLoading || !userFeedbackText.trim()}
-                      className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                      className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-                      Recalcular con mis cambios
+                      Recalcular con reglas
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* Action Buttons Bar */}
-              <div className="pt-4 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
-                <button
-                  onClick={() => setStep(1)}
-                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1"
-                >
-                  <Sliders className="w-3.5 h-3.5" />
-                  Cambiar choferes ({selectedDrivers.length})
-                </button>
+              {/* Footer Action Bar */}
+              <div className="pt-4 border-t border-slate-800 flex flex-col gap-3 shrink-0">
+                {/* Auto-distribute toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={distributeSheetsOnApply}
+                      onChange={(e) => setDistributeSheetsOnApply(e.target.checked)}
+                      className="rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
+                    />
+                    <span>
+                      Al aplicar, <strong>distribuir automáticamente</strong> las hojas de Google Sheets de
+                      todos los choferes y sincronizar la hoja maestra
+                    </span>
+                  </label>
 
-                <div className="flex items-center gap-3 w-full sm:w-auto">
-                  {/* Button 1: Hoy no */}
                   <button
-                    onClick={onClose}
-                    className="flex-1 sm:flex-none px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                    onClick={() => setStep(1)}
+                    className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
                   >
-                    <XCircle className="w-4 h-4 text-slate-400" />
-                    Hoy no
-                  </button>
-
-                  {/* Button 2: Sugerir cambios */}
-                  <button
-                    onClick={() => setShowFeedbackInput(!showFeedbackInput)}
-                    className="flex-1 sm:flex-none px-5 py-2.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/40 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <Edit3 className="w-4 h-4" />
-                    Sugerir cambios
-                  </button>
-
-                  {/* Button 3: Implementar */}
-                  <button
-                    onClick={() => onImplement(aiResult)}
-                    className="flex-1 sm:flex-none px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 text-white text-sm font-bold shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 transition-all"
-                  >
-                    <CheckCircle2 className="w-4.5 h-4.5" />
-                    Implementar
+                    <Sliders className="w-3.5 h-3.5" />
+                    Cambiar choferes / modo ({selectedDrivers.length})
                   </button>
                 </div>
-              </div>
 
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    {alreadyApplied && onUndoApplied && (
+                      <button
+                        onClick={handleUndoClick}
+                        disabled={isUndoing || isApplying}
+                        className="px-4 py-2.5 rounded-xl bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 border border-rose-700/50 text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                      >
+                        <RotateCcw className={`w-4 h-4 ${isUndoing ? 'animate-spin' : ''}`} />
+                        {isUndoing ? 'Revirtiendo...' : 'Deshacer última distribución'}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto justify-end">
+                    <button
+                      onClick={onClose}
+                      disabled={isApplying}
+                      className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <XCircle className="w-4 h-4 text-slate-400" />
+                      {alreadyApplied && !hasUnsavedEdits ? 'Cerrar' : 'Cancelar'}
+                    </button>
+
+                    <button
+                      onClick={() => setShowFeedbackInput(!showFeedbackInput)}
+                      disabled={isApplying}
+                      className="px-4 py-2.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/40 text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <Edit3 className="w-4 h-4" />
+                      Reglas
+                    </button>
+
+                    {(!alreadyApplied || hasUnsavedEdits) && (
+                      <button
+                        onClick={handleApplyClick}
+                        disabled={isApplying || isReassigning}
+                        className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white text-sm font-bold shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 cursor-pointer"
+                      >
+                        {isApplying ? (
+                          <>
+                            <RefreshCw className="w-4 h-4 animate-spin" />
+                            Guardando y distribuyendo...
+                          </>
+                        ) : (
+                          <>
+                            <Zap className="w-4 h-4" />
+                            {distributeSheetsOnApply
+                              ? 'Aplicar y Distribuir Hojas (1-Click)'
+                              : 'Guardar solo en Base de Datos'}
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
-
         </div>
-
       </div>
     </div>
   );
 };
 
 /**
- * Real Leaflet / OpenStreetMap / Satellite Map Component.
- * 100% free, no Google Maps API Key billing errors, rendering real streets, roads, satellite imagery, 
- * base marker, and custom colored pins for every driver delivery!
+ * Interactive Leaflet Map rendering REAL OSRM street-following polylines,
+ * direction flow, numbered stops, and per-driver focus highlighting.
  */
-const RealLeafletMapVisualizer: React.FC<{
+const RealStreetMapVisualizer: React.FC<{
   driverRoutes: DriverRouteSuggestion[];
+  baseCoords: { lat: number; lng: number };
+  focusedDriver: string;
   hoveredClientId: string | null;
   setHoveredClientId: (id: string | null) => void;
-}> = ({ driverRoutes, hoveredClientId, setHoveredClientId }) => {
+  isRealRoad: boolean;
+}> = ({
+  driverRoutes,
+  baseCoords,
+  focusedDriver,
+  hoveredClientId,
+  setHoveredClientId,
+  isRealRoad,
+}) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<any>(null);
+  const markersByClientIdRef = useRef<Map<string, any>>(new Map());
   const [mapType, setMapType] = useState<'streets' | 'satellite'>('streets');
   const [leafletLoaded, setLeafletLoaded] = useState<boolean>(false);
 
-  // Load Leaflet JS & CSS dynamically from CDN
   useEffect(() => {
     if ((window as any).L) {
       setLeafletLoaded(true);
       return;
     }
 
-    const existingCss = document.getElementById('leaflet-css');
-    if (!existingCss) {
+    if (!document.getElementById('leaflet-css')) {
       const cssLink = document.createElement('link');
       cssLink.id = 'leaflet-css';
       cssLink.rel = 'stylesheet';
@@ -599,11 +1048,16 @@ const RealLeafletMapVisualizer: React.FC<{
       script.onload = () => setLeafletLoaded(true);
       document.body.appendChild(script);
     } else {
-      setLeafletLoaded(true);
+      const timer = setInterval(() => {
+        if ((window as any).L) {
+          setLeafletLoaded(true);
+          clearInterval(timer);
+        }
+      }, 100);
+      return () => clearInterval(timer);
     }
   }, []);
 
-  // Initialize and render Leaflet map instance
   useEffect(() => {
     if (!leafletLoaded || !containerRef.current || typeof (window as any).L === 'undefined') return;
     const L = (window as any).L;
@@ -611,125 +1065,166 @@ const RealLeafletMapVisualizer: React.FC<{
     if (mapInstanceRef.current) {
       try {
         mapInstanceRef.current.remove();
-      } catch (e) {
-        // ignore cleanup
+      } catch {
+        // ignore
       }
       mapInstanceRef.current = null;
     }
 
     const map = L.map(containerRef.current, {
-      center: [25.7819168, -100.191302],
+      center: [baseCoords.lat, baseCoords.lng],
       zoom: 11,
       zoomControl: true,
-      attributionControl: false
+      attributionControl: false,
     });
     mapInstanceRef.current = map;
 
-    // Select Tile Layer
-    const tileUrl = mapType === 'satellite'
-      ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-      : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+    const tileUrl =
+      mapType === 'satellite'
+        ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+        : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
 
     L.tileLayer(tileUrl, { maxZoom: 19 }).addTo(map);
 
-    // Base Depot Icon
     const baseIcon = L.divIcon({
       className: 'custom-base-icon',
-      html: `<div style="background:#4F46E5; color:white; font-weight:bold; font-size:11px; padding:3px 8px; border-radius:8px; border:2px solid white; box-shadow:0 4px 6px rgba(0,0,0,0.3); white-space:nowrap;">🏢 BASE</div>`,
-      iconSize: [60, 24],
-      iconAnchor: [30, 12]
+      html: `<div style="background:#4F46E5;color:white;font-weight:900;font-size:11px;padding:3px 9px;border-radius:8px;border:2px solid white;box-shadow:0 4px 10px rgba(0,0,0,0.45);white-space:nowrap;">BASE</div>`,
+      iconSize: [54, 24],
+      iconAnchor: [27, 12],
     });
 
-    L.marker([25.7819168, -100.191302], { icon: baseIcon })
+    L.marker([baseCoords.lat, baseCoords.lng], { icon: baseIcon, zIndexOffset: 1000 })
       .addTo(map)
-      .bindPopup("<b>BASE DE CHOFERES</b><br>Apodaca / Guadalupe");
+      .bindPopup('<b>BASE DE SALIDA</b><br>Cocina Healthy Dreams');
 
-    const bounds = L.latLngBounds([[25.7819168, -100.191302]]);
+    const bounds = L.latLngBounds([[baseCoords.lat, baseCoords.lng]]);
+    markersByClientIdRef.current.clear();
 
-    // Add Driver Routes & Markers
-    driverRoutes.forEach(dr => {
-      const routeLatLngs: [number, number][] = [[25.7819168, -100.191302]];
+    const visibleRoutes =
+      focusedDriver === 'all'
+        ? driverRoutes
+        : driverRoutes.filter((dr) => dr.driverName === focusedDriver);
 
+    visibleRoutes.forEach((dr) => {
+      // Draw REAL OSRM street geometry polyline (solid road path with high-contrast dark casing!)
+      const polyCoords: [number, number][] =
+        dr.routeGeometry && dr.routeGeometry.length >= 2
+          ? dr.routeGeometry
+          : [
+              [baseCoords.lat, baseCoords.lng],
+              ...dr.clients
+                .filter((c) => Number(c.lat) && Number(c.lng))
+                .map((c) => [Number(c.lat), Number(c.lng)] as [number, number]),
+            ];
+
+      if (polyCoords.length >= 2) {
+        // Dark casing underneath for crisp contrast over streets & satellite
+        L.polyline(polyCoords, {
+          color: '#0f172a',
+          weight: focusedDriver === dr.driverName ? 7 : 5.5,
+          opacity: 0.55,
+          dashArray: isRealRoad ? undefined : '6, 6',
+        }).addTo(map);
+
+        // Main colored street path
+        L.polyline(polyCoords, {
+          color: dr.color,
+          weight: focusedDriver === dr.driverName ? 4.5 : 3.2,
+          opacity: 0.92,
+          dashArray: isRealRoad ? undefined : '6, 6',
+        }).addTo(map);
+      }
+
+      // Draw numbered stop markers
       dr.clients.forEach((c, idx) => {
         const lat = Number(c.lat);
         const lng = Number(c.lng);
-        if (lat && lng && !isNaN(lat) && !isNaN(lng) && lat > 20 && lat < 30) {
-          routeLatLngs.push([lat, lng]);
-          bounds.extend([lat, lng]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat === 0 || lng === 0) return;
 
-          const stopNum = idx + 1;
-          const markerIcon = L.divIcon({
-            className: 'custom-stop-icon',
-            html: `<div style="background:${dr.color}; color:white; font-weight:900; font-size:11px; width:26px; height:26px; border-radius:50%; display:flex; align-items:center; justify-content:center; border:2px solid #0f172a; box-shadow:0 2px 4px rgba(0,0,0,0.4); cursor:pointer;">${stopNum}</div>`,
-            iconSize: [26, 26],
-            iconAnchor: [13, 13]
-          });
+        bounds.extend([lat, lng]);
+        const stopNum = idx + 1;
+        const size = 24;
 
-          const m = L.marker([lat, lng], { icon: markerIcon }).addTo(map);
-          m.bindPopup(`<b>${dr.driverName} - #${stopNum}</b><br>${c.name}<br>${c.address || ''}`);
+        const markerIcon = L.divIcon({
+          className: 'custom-stop-icon',
+          html: `<div style="background:${dr.color};color:white;font-weight:900;font-size:11px;width:${size}px;height:${size}px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:2px solid #0f172a;box-shadow:0 2px 6px rgba(0,0,0,0.5);cursor:pointer;">${stopNum}</div>`,
+          iconSize: [size, size],
+          iconAnchor: [size / 2, size / 2],
+        });
 
-          m.on('mouseover', () => setHoveredClientId(c.id));
-          m.on('mouseout', () => setHoveredClientId(null));
-        }
-      });
-
-      // Draw polyline connecting stops
-      if (routeLatLngs.length > 1) {
-        L.polyline(routeLatLngs, {
-          color: dr.color,
-          weight: 3.5,
-          opacity: 0.85,
-          dashArray: '6, 6'
+        const m = L.marker([lat, lng], {
+          icon: markerIcon,
+          zIndexOffset: 200,
         }).addTo(map);
-      }
+
+        const legInfo =
+          c.distFromPrevKm > 0
+            ? `<br><span style="color:#6366f1;font-weight:600;">+${c.distFromPrevKm} km • ~${c.etaFromPrevMin} min${c.legStreetSummary ? ` (${c.legStreetSummary})` : ''}</span>`
+            : '';
+
+        m.bindPopup(
+          `<b>${dr.driverName} — Parada #${stopNum}</b><br>${c.name}<br><small>${c.address || c.location || ''}</small>${legInfo}`
+        );
+
+        m.on('mouseover', () => setHoveredClientId(c.id));
+        m.on('mouseout', () => setHoveredClientId(null));
+        markersByClientIdRef.current.set(String(c.id), m);
+      });
     });
 
     if (bounds.isValid()) {
-      map.fitBounds(bounds, { padding: [30, 30] });
+      map.fitBounds(bounds, { padding: [32, 32] });
     }
 
     return () => {
+      markersByClientIdRef.current.clear();
       if (mapInstanceRef.current) {
         try {
           mapInstanceRef.current.remove();
-        } catch (e) {
-          // ignore cleanup
+        } catch {
+          // ignore
         }
         mapInstanceRef.current = null;
       }
     };
-  }, [leafletLoaded, driverRoutes, mapType]);
+  }, [leafletLoaded, driverRoutes, baseCoords, focusedDriver, mapType, isRealRoad]);
+
+  // Smoothly open popup / highlight hovered stop without recreating the map
+  useEffect(() => {
+    if (!hoveredClientId) return;
+    const marker = markersByClientIdRef.current.get(String(hoveredClientId));
+    if (marker && typeof marker.openPopup === 'function') {
+      marker.openPopup();
+    }
+  }, [hoveredClientId]);
 
   return (
-    <div className="relative h-72 md:h-80 w-full bg-slate-950 rounded-lg border border-slate-800/90 overflow-hidden shadow-inner">
-      
-      {/* Map Canvas Container */}
+    <div className="relative h-80 md:h-96 w-full bg-slate-950 rounded-lg border border-slate-800/90 overflow-hidden shadow-inner">
       <div ref={containerRef} className="w-full h-full z-10" />
 
-      {/* Layer Toggle Controls */}
       <div className="absolute top-3 right-3 z-[1000] flex bg-slate-900/90 backdrop-blur-md p-1 rounded-lg border border-slate-700/80 shadow-lg">
         <button
           onClick={() => setMapType('streets')}
-          className={`px-3 py-1 text-xs font-bold rounded transition-colors ${
+          className={`px-3 py-1 text-xs font-bold rounded transition-colors cursor-pointer ${
             mapType === 'streets' ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:text-white'
           }`}
         >
-          🗺️ Calles Real
+          Calles Reales
         </button>
         <button
           onClick={() => setMapType('satellite')}
-          className={`px-3 py-1 text-xs font-bold rounded transition-colors ${
+          className={`px-3 py-1 text-xs font-bold rounded transition-colors cursor-pointer ${
             mapType === 'satellite' ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:text-white'
           }`}
         >
-          🛰️ Satélite
+          Satélite
         </button>
       </div>
 
       {!leafletLoaded && (
         <div className="absolute inset-0 bg-slate-950 flex items-center justify-center text-slate-400 text-xs font-medium z-20">
           <RefreshCw className="w-5 h-5 animate-spin mr-2 text-indigo-400" />
-          Cargando mapa interactivo...
+          Cargando mapa interactivo de calles reales...
         </div>
       )}
     </div>

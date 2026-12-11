@@ -488,6 +488,7 @@ export const deleteClientFromGoogleSheets = async (
 
 /**
  * Distributes active client lists to each driver's individual spreadsheet
+ * and optionally syncs the Master Sheet REPARTIDOR column in a single atomic batch.
  */
 export const distributeRoutesToGoogleSheets = async (
     routeType: 'Matutina' | 'Vespertina',
@@ -495,15 +496,24 @@ export const distributeRoutesToGoogleSheets = async (
         driverName: string;
         sheetId: string;
         clients: Array<{
+            orden?: number;
             name: string;
             phone: string;
             address: string;
             locationLink: string;
+            coords?: string;
             planType: string;
             tiempos: number;
             exclusions: string;
+            bags?: number;
+            accessCode?: string;
+            accessQr?: string;
         }>;
-    }>
+    }>,
+    options?: {
+        syncMasterDrivers?: boolean;
+        masterDriverAssignments?: Array<{ name: string; driver: string; routeOrder?: number }>;
+    }
 ): Promise<boolean> => {
     const url = GAS_URLS[routeType];
     if (!url) {
@@ -513,10 +523,17 @@ export const distributeRoutesToGoogleSheets = async (
 
     try {
         console.log(`[GoogleSheetsService] Distributing active routes for ${routeType} to drivers sheets...`);
-        return await sendToGoogleAppsScript(routeType, {
+        const payload: Record<string, any> = {
             action: 'distribute_routes',
             distributions
-        });
+        };
+        if (options?.syncMasterDrivers) {
+            payload.syncMasterDrivers = true;
+            if (options.masterDriverAssignments && options.masterDriverAssignments.length > 0) {
+                payload.masterDriverAssignments = options.masterDriverAssignments;
+            }
+        }
+        return await sendToGoogleAppsScript(routeType, payload);
     } catch (error) {
         console.error('[GoogleSheetsService] Error distributing routes to Google Sheets:', error);
         return false;

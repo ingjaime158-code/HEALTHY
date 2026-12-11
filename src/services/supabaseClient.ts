@@ -1,7 +1,8 @@
 import { createClient } from '@supabase/supabase-js';
 
-const rawUrl = import.meta.env.VITE_SUPABASE_URL;
-const rawKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const env = (import.meta as any)?.env || {};
+const rawUrl = env.VITE_SUPABASE_URL;
+const rawKey = env.VITE_SUPABASE_ANON_KEY;
 
 const supabaseUrl = rawUrl || 'https://pwquntnvqwdcrmtjgedb.supabase.co';
 // Si el entorno de compilación aún tiene la clave JWT heredada deshabilitada (eyJ...), usar la nueva Publishable Key

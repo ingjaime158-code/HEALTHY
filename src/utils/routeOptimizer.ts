@@ -359,15 +359,18 @@ export function calculateMatrixRouteDistance(
 ): number {
   if (routeIndices.length === 0) return 0;
 
-  let total = distanceMatrix[0]?.[routeIndices[0]] ?? 0;
+  const getEdge = (from: number, to: number): number => {
+    const val = distanceMatrix[from]?.[to];
+    return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : 1e9;
+  };
+
+  let total = getEdge(0, routeIndices[0]);
   for (let i = 0; i < routeIndices.length - 1; i++) {
-    const fromIdx = routeIndices[i];
-    const toIdx = routeIndices[i + 1];
-    total += distanceMatrix[fromIdx]?.[toIdx] ?? 0;
+    total += getEdge(routeIndices[i], routeIndices[i + 1]);
   }
 
   if (endAtStart) {
-    total += distanceMatrix[routeIndices[routeIndices.length - 1]]?.[0] ?? 0;
+    total += getEdge(routeIndices[routeIndices.length - 1], 0);
   }
   return total;
 }
@@ -624,6 +627,33 @@ export function solveTSPWithMatrix(
   let bestScore = Infinity;
   let bestRouteOpenDistance = 0;
 
+  // Also evaluate unconstrained open optimization (without forcing top-5 furthest last)
+  // so corridors where a slightly closer stop gives a dramatically cleaner one-way sequence can win!
+  const freeNN = optimizeTSPSequenceWithMatrix(
+    nearestNeighborTSPWithMatrix(validStops.length, distanceMatrix),
+    distanceMatrix,
+    false,
+    false
+  );
+  const freeCI = optimizeTSPSequenceWithMatrix(
+    cheapestInsertionTSPWithMatrix(validStops.length, distanceMatrix, false),
+    distanceMatrix,
+    false,
+    false
+  );
+  for (const freeCand of [freeNN, freeCI]) {
+    const openDist = calculateMatrixRouteDistance(freeCand, distanceMatrix, false);
+    const lastIdx = freeCand[freeCand.length - 1];
+    const retVal = distanceMatrix[lastIdx]?.[0];
+    const returnDist = typeof retVal === 'number' && Number.isFinite(retVal) ? retVal : 0;
+    const compositeScore = openDist + returnDist * 0.25;
+    if (compositeScore < bestScore) {
+      bestScore = compositeScore;
+      bestIndices = freeCand;
+      bestRouteOpenDistance = openDist;
+    }
+  }
+
   for (const candidate of candidates) {
     const excludeIndex = candidate.matrixIdx;
 
@@ -643,10 +673,11 @@ export function solveTSPWithMatrix(
     const openDist = Math.min(nnDistOpt, ciDistOpt);
 
     // Distancia de regreso del punto final al origen según la matriz
-    const returnDist = distanceMatrix[candidate.matrixIdx]?.[0] ?? candidate.distFromOrigin;
+    const retVal = distanceMatrix[candidate.matrixIdx]?.[0];
+    const returnDist = typeof retVal === 'number' && Number.isFinite(retVal) ? retVal : candidate.distFromOrigin;
 
-    // Puntuación compuesta (Costo del chofer: distancia de entregas + 0.6x distancia de retorno)
-    const compositeScore = openDist + returnDist * 0.6;
+    // Puntuación compuesta (Costo del chofer: distancia de entregas + 0.25x distancia de retorno)
+    const compositeScore = openDist + returnDist * 0.25;
 
     if (compositeScore < bestScore) {
       bestScore = compositeScore;
